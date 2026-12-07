@@ -351,7 +351,9 @@ protected:
         if (_owns_urma_init) {
             EXPECT_EQ(URMA_SUCCESS, urma_uninit());
         }
-        urma::g_skip_urma_init = true;
+        // The global pool owns IOBuf blocks that may still be in thread-local
+        // caches. Keep the registered allocator active once the pool exists.
+        urma::g_skip_urma_init = urma::GetUrmaContext() == nullptr;
         urma::g_urma_available.store(true, butil::memory_order_relaxed);
     }
 
@@ -654,11 +656,18 @@ TEST_F(UrmaMockTest, endpoint_reads_receive_slots_in_provider_delivery_order) {
         urma::FLAGS_urma_recv_zerocopy = zerocopy;
         Socket socket(Socket::Forbidden{});
         urma::UrmaEndpoint endpoint(&socket);
-        ASSERT_EQ(0, endpoint.AllocateResources());
+        endpoint._resource = new urma::UrmaResource;
+        urma_jfr_cfg_t jfr_cfg{};
+        jfr_cfg.depth = 2;
+        jfr_cfg.max_sge = 1;
+        endpoint._resource->jfr = urma_create_jfr(context, &jfr_cfg);
+        ASSERT_NE(nullptr, endpoint._resource->jfr);
+        endpoint._rq_size = 2;
+        endpoint._rbuf.resize(endpoint._rq_size);
+        endpoint._rbuf_data.resize(endpoint._rq_size, nullptr);
         // Simulate a provider placing B in slot 0 and A in slot 1. Its CQ
         // has restored logical delivery order, independent of RQ slot order.
-        ASSERT_EQ(0, endpoint.PostRecv(0, false));
-        ASSERT_EQ(0, endpoint.PostRecv(1, false));
+        ASSERT_EQ(0, endpoint.PostInitialReceives());
         memcpy(endpoint._rbuf_data[0], "bbbb", 4);
         memcpy(endpoint._rbuf_data[1], "aaa", 3);
 
