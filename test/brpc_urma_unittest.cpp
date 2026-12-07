@@ -24,6 +24,7 @@
 #include "butil/atomicops.h"
 #include "butil/sys_byteorder.h"
 #include "urma_api.h"
+#include "brpc/urma/urma_endpoint.h"
 #include "brpc/urma/urma_handshake.h"
 #include "brpc/urma/urma_handshake.pb.h"
 #include "brpc/urma/urma_helper.h"
@@ -35,6 +36,8 @@ namespace brpc {
 namespace urma {
 
 DECLARE_int32(urma_client_handshake_version);
+DECLARE_bool(urma_recv_zerocopy);
+DECLARE_int32(urma_zerocopy_min_size);
 extern bool g_skip_urma_init;
 extern butil::atomic<bool> g_urma_available;
 
@@ -273,6 +276,44 @@ TEST(UrmaHandshakeTest, supported_by_urma_protocol_allowlist) {
     EXPECT_FALSE(urma::SupportedByUrma("nshead"));
 }
 
+TEST(UrmaEndpointTest, out_of_order_send_completion_releases_the_right_buffer) {
+    Socket socket(Socket::Forbidden{});
+    urma::UrmaEndpoint endpoint(&socket);
+    endpoint._sbuf.resize(2);
+    endpoint._sq_completed.resize(2, 0);
+    endpoint._local_window_capacity = 2;
+    endpoint._sq_next_wr_id.store(3, butil::memory_order_relaxed);
+    endpoint._sbuf[0].append("first");
+    endpoint._sbuf[1].append("second");
+
+    urma_cr_t cr{};
+    cr.status = URMA_CR_SUCCESS;
+    cr.user_ctx = 2;
+    EXPECT_EQ(0, endpoint.HandleCompletion(cr));
+    EXPECT_EQ("first", endpoint._sbuf[0].to_string());
+    EXPECT_TRUE(endpoint._sbuf[1].empty());
+    EXPECT_EQ(0, endpoint._sq_window_size.load(butil::memory_order_relaxed));
+    EXPECT_EQ(-1, endpoint.HandleCompletion(cr));
+    EXPECT_EQ(EPROTO, errno);
+
+    cr.user_ctx = 1;
+    EXPECT_EQ(0, endpoint.HandleCompletion(cr));
+    EXPECT_TRUE(endpoint._sbuf[0].empty());
+    EXPECT_EQ(2, endpoint._sq_window_size.load(butil::memory_order_relaxed));
+
+    // WR 3 reuses slot 0. An old completion for WR 1 cannot release it.
+    endpoint._sbuf[0].append("third");
+    endpoint._sq_next_wr_id.store(4, butil::memory_order_relaxed);
+    endpoint._sq_window_size.store(1, butil::memory_order_relaxed);
+    EXPECT_EQ(-1, endpoint.HandleCompletion(cr));
+    EXPECT_EQ(EPROTO, errno);
+    EXPECT_EQ("third", endpoint._sbuf[0].to_string());
+    cr.user_ctx = 3;
+    EXPECT_EQ(0, endpoint.HandleCompletion(cr));
+    EXPECT_TRUE(endpoint._sbuf[0].empty());
+    EXPECT_EQ(2, endpoint._sq_window_size.load(butil::memory_order_relaxed));
+}
+
 // ---------------------------------------------------------------------------
 // URMA mock smoke test: drives urma_init / device enumeration / context /
 // jetty / post / poll. These tests rely on mock semantics and are skipped
@@ -280,6 +321,8 @@ TEST(UrmaHandshakeTest, supported_by_urma_protocol_allowlist) {
 // ---------------------------------------------------------------------------
 class UrmaMockTest : public ::testing::Test {
 protected:
+    void KeepMockInitialized() { _owns_urma_init = false; }
+
     void SetUp() override {
         urma::g_skip_urma_init = false;
 
@@ -530,11 +573,13 @@ TEST_F(UrmaMockTest,
     EXPECT_EQ(1, receiver_cr[0].flag.bs.s_r);
     EXPECT_EQ(URMA_CR_OPC_SEND, receiver_cr[0].opcode);
     EXPECT_EQ(0u, receiver_cr[0].imm_data);
+    EXPECT_EQ(99u, receiver_cr[0].user_ctx);
     EXPECT_EQ(sizeof(payload), receiver_cr[0].completion_len);
     EXPECT_EQ(0, memcmp(payload, recv_buf, sizeof(payload)));
     EXPECT_EQ(1, receiver_cr[1].flag.bs.s_r);
     EXPECT_EQ(URMA_CR_OPC_SEND_WITH_IMM, receiver_cr[1].opcode);
     EXPECT_EQ(13u, receiver_cr[1].imm_data);
+    EXPECT_EQ(100u, receiver_cr[1].user_ctx);
     EXPECT_EQ(0u, receiver_cr[1].completion_len);
 
     // Exercise the response direction as well. Production posts all receive
@@ -591,6 +636,50 @@ TEST_F(UrmaMockTest,
     urma_delete_jfce(sender_jfce);
     urma_delete_context(ctx);
     urma_free_device_list(devices);
+}
+
+TEST_F(UrmaMockTest, endpoint_reads_receive_slots_in_provider_delivery_order) {
+    gflags::FlagSaver flags;
+    gflags::SetCommandLineOption("urma_buffer_count", "256");
+    gflags::SetCommandLineOption("urma_prepared_jetty_cnt", "0");
+    urma::GlobalUrmaInitializeOrDie();
+    urma_context_t* context = urma::GetUrmaContext();
+    ASSERT_NE(nullptr, context);
+    // The process-wide registered pool retains this mock context.
+    KeepMockInitialized();
+    urma::FLAGS_urma_zerocopy_min_size = 0;
+
+    for (bool zerocopy : {false, true}) {
+        SCOPED_TRACE(zerocopy);
+        urma::FLAGS_urma_recv_zerocopy = zerocopy;
+        Socket socket(Socket::Forbidden{});
+        urma::UrmaEndpoint endpoint(&socket);
+        ASSERT_EQ(0, endpoint.AllocateResources());
+        // Simulate a provider placing B in slot 0 and A in slot 1. Its CQ
+        // has restored logical delivery order, independent of RQ slot order.
+        ASSERT_EQ(0, endpoint.PostRecv(0, false));
+        ASSERT_EQ(0, endpoint.PostRecv(1, false));
+        memcpy(endpoint._rbuf_data[0], "bbbb", 4);
+        memcpy(endpoint._rbuf_data[1], "aaa", 3);
+
+        urma_cr_t cr{};
+        cr.status = URMA_CR_SUCCESS;
+        cr.opcode = URMA_CR_OPC_SEND;
+        cr.flag.bs.s_r = 1;
+        cr.user_ctx = 2;
+        cr.completion_len = 3;
+        ASSERT_EQ(3, endpoint.HandleCompletion(cr));
+        EXPECT_EQ("aaa", endpoint._input_processor.read_buf().to_string());
+
+        cr.user_ctx = 1;
+        cr.completion_len = 4;
+        ASSERT_EQ(4, endpoint.HandleCompletion(cr));
+        EXPECT_EQ("aaabbbb", endpoint._input_processor.read_buf().to_string());
+
+        cr.user_ctx = endpoint._rq_size + 1;
+        EXPECT_EQ(-1, endpoint.HandleCompletion(cr));
+        EXPECT_EQ(EPROTO, errno);
+    }
 }
 
 #else  // BRPC_WITH_URMA
