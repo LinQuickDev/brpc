@@ -87,6 +87,9 @@ struct UrmaResource {
     urma_jfce_t* jfce{nullptr};   // event mode only; null in polling mode
     urma_jfr_t* jfr{nullptr};
     urma_jetty_t* jetty{nullptr};
+    // Set only after the provider has enabled ordered balance on this Jetty.
+    // The current UMDK API has no such capability and leaves the version at 0.
+    uint32_t ordered_bonding_version{0};
     // Imported peer objects (created per-connection, not pooled).
     urma_target_jetty_t* remote_jetty{nullptr};
     urma_target_seg_t* remote_seg{nullptr};

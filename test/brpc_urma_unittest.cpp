@@ -17,17 +17,20 @@
 
 #include <cstring>
 #include <limits>
+#include <sys/socket.h>
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 
 #if BRPC_WITH_URMA
 #include "butil/atomicops.h"
+#include "butil/fd_guard.h"
 #include "butil/sys_byteorder.h"
 #include "urma_api.h"
 #include "brpc/urma/urma_endpoint.h"
 #include "brpc/urma/urma_handshake.h"
 #include "brpc/urma/urma_handshake.pb.h"
 #include "brpc/urma/urma_helper.h"
+#include "brpc/urma_transport.h"
 #include "urma_types.h"
 
 using namespace brpc;
@@ -140,6 +143,70 @@ TEST(UrmaHandshakeTest, v3_protobuf_roundtrip) {
     EXPECT_EQ(msg.seg_va(), msg2.seg_va());
     EXPECT_EQ(msg.seg_len(), msg2.seg_len());
     EXPECT_EQ(msg.seg_token_id(), msg2.seg_token_id());
+}
+
+TEST(UrmaHandshakeTest, ordered_bonding_requires_matching_enabled_providers) {
+    const uint32_t v1 = urma::ORDERED_BONDING_V1;
+    EXPECT_TRUE(urma::CanNegotiateOrderedBonding(false, 0, 0));
+    EXPECT_FALSE(urma::CanNegotiateOrderedBonding(false, 0, v1));
+    EXPECT_FALSE(urma::CanNegotiateOrderedBonding(true, 0, 0));
+    EXPECT_FALSE(urma::CanNegotiateOrderedBonding(true, 0, v1));
+    EXPECT_FALSE(urma::CanNegotiateOrderedBonding(true, v1, 0));
+    EXPECT_FALSE(urma::CanNegotiateOrderedBonding(true, v1, v1 + 1));
+    EXPECT_FALSE(urma::CanNegotiateOrderedBonding(true, v1 + 1, v1 + 1));
+    EXPECT_TRUE(urma::CanNegotiateOrderedBonding(true, v1, v1));
+}
+
+TEST(UrmaHandshakeTest, ordered_bonding_v3_advertisement_and_disabled_hello) {
+    int fds[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    butil::fd_guard client_fd(fds[0]);
+    butil::fd_guard server_fd(fds[1]);
+    Socket client(Socket::Forbidden{});
+    Socket server(Socket::Forbidden{});
+    client._fd.store(client_fd, butil::memory_order_relaxed);
+    server._fd.store(server_fd, butil::memory_order_relaxed);
+    auto* transport = new UrmaTransport;
+    server._transport.reset(transport);
+    urma::UrmaEndpoint client_ep(&client);
+    urma::UrmaEndpoint server_ep(&server);
+    urma::UrmaHandshakeClientV3 reader(&client_ep);
+
+    urma::UrmaHello hello;
+    server_ep.FillLocalHelloV3(&hello);
+    hello.set_jetty_id(1);
+    hello.set_seg_va(4096);
+    hello.set_seg_len(8192);
+    ASSERT_FALSE(hello.has_ordered_bonding_version());
+    ASSERT_EQ(0, server_ep.WriteHelloV3(hello));
+    urma::ParsedHello peer;
+    bool negotiated = false;
+    ASSERT_EQ(0, reader.ReceiveAndParseRemoteHello(&peer, &negotiated));
+    EXPECT_TRUE(negotiated);
+    EXPECT_EQ(0u, peer.ordered_bonding_version);
+
+    hello.set_ordered_bonding_version(urma::ORDERED_BONDING_V1);
+    ASSERT_EQ(0, server_ep.WriteHelloV3(hello));
+    ASSERT_EQ(0, reader.ReceiveAndParseRemoteHello(&peer, &negotiated));
+    EXPECT_TRUE(negotiated);
+    EXPECT_EQ(urma::ORDERED_BONDING_V1, peer.ordered_bonding_version);
+
+    server_ep._resource = new urma::UrmaResource;
+    server_ep._resource->ordered_bonding_version = urma::ORDERED_BONDING_V1;
+    transport->_urma_state.store(UrmaTransport::URMA_OFF,
+                                  butil::memory_order_relaxed);
+    urma::UrmaHandshakeServerV3 writer(&server_ep);
+    ASSERT_EQ(0, writer.SendLocalHello());
+    ASSERT_EQ(0, reader.ReceiveAndParseRemoteHello(&peer, &negotiated));
+    EXPECT_FALSE(negotiated);
+    EXPECT_EQ(0u, peer.ordered_bonding_version);
+
+    urma::UrmaHandshakeServerV2 legacy_writer(&server_ep);
+    urma::UrmaHandshakeClientV2 legacy_reader(&client_ep);
+    ASSERT_EQ(0, legacy_writer.SendLocalHello());
+    negotiated = true;
+    ASSERT_EQ(0, legacy_reader.ReceiveAndParseRemoteHello(&peer, &negotiated));
+    EXPECT_FALSE(negotiated);
 }
 
 // ---------------------------------------------------------------------------

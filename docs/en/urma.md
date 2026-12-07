@@ -184,6 +184,12 @@ immediately after context creation and before creating segments or queues.
 The default standalone+IODIE combination matches the UMDK performance tool.
 Bonding support requires the provider extension header `urma_ubagg.h`.
 
+In `balance` mode, both endpoints must enable the same provider-backed
+ordered bonding version on their Jettys. The client uses the protobuf v3
+handshake to advertise that version. If either side cannot agree on a version,
+the connection uses TCP before any RPC data is sent. Current UMDK providers
+without ordered balance support therefore use TCP in this mode.
+
 ## Coexistence with UBRing
 
 UrmaTransport is the recommended transport for **large packets and

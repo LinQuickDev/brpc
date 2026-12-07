@@ -308,6 +308,9 @@ void UrmaEndpoint::FillLocalHelloV3(UrmaHello* out) const {
     out->set_seg_va(p.seg_va);
     out->set_seg_len(p.seg_len);
     out->set_seg_token_id(p.seg_token_id);
+    if (_resource && _resource->ordered_bonding_version != 0) {
+        out->set_ordered_bonding_version(_resource->ordered_bonding_version);
+    }
 }
 
 int UrmaEndpoint::WriteHelloV3(const UrmaHello& msg) {
@@ -375,6 +378,7 @@ int UrmaEndpoint::ReadAndParseHelloV3(ParsedHello* out, bool* negotiated) {
     out->seg_va = msg.seg_va();
     out->seg_len = msg.seg_len();
     out->seg_token_id = msg.seg_token_id();
+    out->ordered_bonding_version = msg.ordered_bonding_version();
     if (!ValidHello(*out)) {
         return 0;
     }
@@ -736,6 +740,10 @@ ssize_t UrmaEndpoint::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
         // Piggybacking credits turns every payload into SEND_IMM and can
         // produce asymmetric completions with the bonding provider.
         wr.opcode = URMA_OPC_SEND;
+        if (_resource->ordered_bonding_version != 0) {
+            wr.flag.bs.place_order = URMA_STRONG_ORDER;
+            wr.flag.bs.comp_order = 1;
+        }
         wr.flag.bs.complete_enable = 1;
         wr.tjetty = _resource->remote_jetty;
         wr.send.src = sg;
@@ -865,6 +873,10 @@ int UrmaEndpoint::SendImm(uint32_t imm) {
     urma_jfs_wr_t wr{};
     std::memset(&wr, 0, sizeof(wr));
     wr.opcode = URMA_OPC_SEND_IMM;
+    if (_resource->ordered_bonding_version != 0) {
+        wr.flag.bs.place_order = URMA_STRONG_ORDER;
+        wr.flag.bs.comp_order = 1;
+    }
     wr.flag.bs.complete_enable = 1;
     wr.flag.bs.solicited_enable = 1;
     wr.tjetty = _resource->remote_jetty;
@@ -1282,9 +1294,9 @@ void UrmaEndpoint::OnNewDataFromTcp(Socket* m) {
 }
 
 inline void UrmaEndpoint::TryReadOnTcp() {
-    if (_state.load(butil::memory_order_acquire) == FALLBACK_TCP) {
-        InputMessenger::OnNewMessages(_socket);
-    }
+    // The event owner may already be consuming the first TCP frame.
+    Socket::OnInputEvent(reinterpret_cast<void*>(_socket->id()), 0,
+                         BTHREAD_ATTR_NORMAL);
 }
 
 static void TryReadOnTcpDuringUrmaEst(Socket* socket) {
@@ -1357,6 +1369,15 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
+    const bool balance = RequiresOrderedUrmaBonding();
+    const uint32_t local_order = ep->_resource->ordered_bonding_version;
+    if (balance && local_order != ORDERED_BONDING_V1) {
+        // No hello was sent, so the server can read the first TCP RPC normally.
+        LOG_EVERY_SECOND(WARNING) << "URMA bonding provider has not enabled "
+                                     "ordered balance; falling back to TCP";
+        ep->FallbackToTcp(tp, true);
+        return nullptr;
+    }
     // Prepost the shared JFR before sending the client hello so the peer sees
     // a ready receive queue as soon as its import completes.
     if (ep->PostInitialReceives() < 0) {
@@ -1380,6 +1401,19 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         return nullptr;
     }
     if (!negotiated) {
+        ep->FallbackToTcp(tp, true);
+        return nullptr;
+    }
+    if (!CanNegotiateOrderedBonding(balance, local_order,
+                                    remote.ordered_bonding_version)) {
+        // A valid server hello leaves the server waiting for the final ACK.
+        // Decline before the client writer starts sending TCP application data.
+        uint32_t flags_be = 0;
+        ep->_state = C_ACK_SEND;
+        if (ep->WriteToFd(&flags_be, HELLO_ACK_LEN) < 0) {
+            ep->FailHandshake(tp, errno ? errno : EIO, "send disabled client ack");
+            return nullptr;
+        }
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
@@ -1439,6 +1473,22 @@ void* UrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
     if (ep->AllocateResources() < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "allocate server resources");
+        return nullptr;
+    }
+    if (!CanNegotiateOrderedBonding(RequiresOrderedUrmaBonding(),
+                                    ep->_resource->ordered_bonding_version,
+                                    remote.ordered_bonding_version)) {
+        // A disabled hello is the fallback signal for legacy v2 and v3 clients.
+        // Keep ownership of the TCP reader until the response is written.
+        LOG_EVERY_SECOND(WARNING) << "URMA peers do not share an enabled "
+                                     "ordered bonding version; falling back to TCP";
+        tp->_urma_state = UrmaTransport::URMA_OFF;
+        ep->_state = S_HELLO_SEND;
+        if (hs->SendLocalHello() < 0) {
+            ep->FailHandshake(tp, errno ? errno : EIO, "send disabled server hello");
+            return nullptr;
+        }
+        ep->FallbackToTcp(tp, true);
         return nullptr;
     }
     const bool bonding = IsUrmaBondingDevice();

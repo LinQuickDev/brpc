@@ -120,6 +120,7 @@ static urma_device_attr_t g_device_attr{};
 static int g_max_sge = 1;
 static size_t g_recv_block_size = 8 * 1024;
 static bool g_is_bonding_device = false;
+static bool g_requires_ordered_bonding = false;
 // Prefer the device capability table and retain priority 6 as a compatibility
 // fallback for CTP providers that do not report a priority.
 static uint8_t g_jetty_priority = 6;
@@ -227,6 +228,7 @@ bool ConfigureBondingMode(const std::string& device_name) {
         errno = status > 0 ? status : EIO;
         return false;
     }
+    g_requires_ordered_bonding = bond_in.bonding_mode == BONDP_BONDING_MODE_BALANCE;
     return true;
 #else
     LOG(ERROR) << "URMA bonding device " << device_name
@@ -449,6 +451,7 @@ static void GlobalRelease() {
     g_local_eid = urma_eid_t{};
     g_has_local_eid = false;
     g_is_bonding_device = false;
+    g_requires_ordered_bonding = false;
     g_jetty_priority = 6;
     if (g_owns_urma_init) {
         const urma_status_t status = urma_uninit();
@@ -675,6 +678,7 @@ const urma_eid_t* GetUrmaLocalEid() {
     return g_has_local_eid ? &g_local_eid : nullptr;
 }
 bool IsUrmaBondingDevice() { return g_is_bonding_device; }
+bool RequiresOrderedUrmaBonding() { return g_requires_ordered_bonding; }
 int FindUrmaPriorityForTpType(const urma_device_attr_t& attr,
                               urma_tp_type_t tp_type) {
     const union urma_tp_type_en expected = TpTypeCapability(tp_type);
