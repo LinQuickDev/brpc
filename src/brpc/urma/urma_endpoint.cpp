@@ -74,6 +74,11 @@ static const size_t HELLO_ACK_LEN = 4;
 static const uint32_t HELLO_ACK_URMA_OK = 0x1;
 static const size_t IOBUF_BLOCK_HEADER_LEN = sizeof(butil::IOBuf::Block);
 
+// UMDK bondp_set_cr_port_idx() uses the virtual Jetty ID field (bits 22 to 37)
+// after converting the physical CR. Older bonding providers clear that field.
+// Keep the other bits so malformed receive credits still fail validation.
+static constexpr uint64_t BONDP_CR_PORT_MASK = UINT64_C(0xffff) << 22;
+
 // ---- Globals: prepared jetty pool + poller groups ----
 struct PreparedJetty {
     UrmaResource* res;
@@ -921,8 +926,7 @@ int UrmaEndpoint::SendAck(int num) {
     return 0;
 }
 
-ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr) {
-    bool zerocopy = FLAGS_urma_recv_zerocopy;
+ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr, bool bonding) {
     if (cr.status != URMA_CR_SUCCESS) {
         LOG(WARNING) << "URMA completion failed, status=" << cr.status;
         errno = EIO;
@@ -1008,13 +1012,21 @@ ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr) {
         return -1;
     }
     const uint16_t slot = static_cast<uint16_t>(cr.user_ctx - 1);
-    if (cr.opcode == URMA_CR_OPC_SEND_WITH_IMM && cr.imm_data > 0) {
-        if (cr.imm_data > _local_window_capacity) {
-            LOG(WARNING) << "Invalid URMA receive credit: " << cr.imm_data;
+    if (cr.completion_len > GetUrmaRecvBlockSize()) {
+        LOG(WARNING) << "URMA completion exceeds receive buffer: "
+                     << cr.completion_len;
+        errno = EPROTO;
+        return -1;
+    }
+    const uint64_t credit = bonding ? cr.imm_data & ~BONDP_CR_PORT_MASK : cr.imm_data;
+    if (cr.opcode == URMA_CR_OPC_SEND_WITH_IMM && credit > 0) {
+        if (credit > _local_window_capacity) {
+            LOG(WARNING) << "Invalid URMA receive credit: " << credit
+                         << " raw_imm=" << cr.imm_data;
             errno = EPROTO;
             return -1;
         }
-        const uint16_t acks = static_cast<uint16_t>(cr.imm_data);
+        const uint16_t acks = static_cast<uint16_t>(credit);
         uint16_t old =
             _remote_rq_window_size.load(butil::memory_order_relaxed);
         while (true) {
@@ -1023,7 +1035,7 @@ ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr) {
                     << "URMA receive credit exceeds window: old=" << old
                     << " credit=" << acks
                     << " capacity=" << _local_window_capacity
-                    << " imm=" << cr.imm_data
+                    << " raw_imm=" << cr.imm_data
                     << " remote_window_capacity="
                     << _remote_window_capacity
                     << " on " << _socket->description();
@@ -1044,20 +1056,15 @@ ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr) {
         errno = EPROTO;
         return -1;
     }
-    if (cr.completion_len > GetUrmaRecvBlockSize()) {
-        LOG(WARNING) << "URMA completion exceeds receive buffer: "
-                     << cr.completion_len;
-        errno = EPROTO;
-        return -1;
-    }
-    if (cr.completion_len < static_cast<uint32_t>(FLAGS_urma_zerocopy_min_size)) {
-        zerocopy = false;
-    }
-    butil::IOPortal& read_buf = _input_processor.read_buf();
-    if (zerocopy) {
-        _rbuf[slot].cutn(&read_buf, cr.completion_len);
-    } else {
-        read_buf.append(_rbuf_data[slot], cr.completion_len);
+    const bool zerocopy = FLAGS_urma_recv_zerocopy && cr.completion_len > 0 &&
+        cr.completion_len >= static_cast<uint32_t>(FLAGS_urma_zerocopy_min_size);
+    if (cr.completion_len > 0) {
+        butil::IOPortal& read_buf = _input_processor.read_buf();
+        if (zerocopy) {
+            _rbuf[slot].cutn(&read_buf, cr.completion_len);
+        } else {
+            read_buf.append(_rbuf_data[slot], cr.completion_len);
+        }
     }
     if (PostRecv(slot, zerocopy) < 0) {
         return -1;
@@ -1120,6 +1127,7 @@ void UrmaEndpoint::PollCq(Socket* m) {
     }
 
     const bool event_mode = !FLAGS_urma_use_polling;
+    const bool bonding = IsUrmaBondingDevice();
     int progress = Socket::PROGRESS_INIT;
     while (true) {
         urma_jfc_t* event_jfc = nullptr;
@@ -1154,7 +1162,7 @@ void UrmaEndpoint::PollCq(Socket* m) {
                     if (s->Failed()) {
                         return ECANCELED;
                     }
-                    const ssize_t nr = ep->HandleCompletion(crs[i]);
+                    const ssize_t nr = ep->HandleCompletion(crs[i], bonding);
                     if (nr < 0) {
                         return errno ? errno : EIO;
                     }

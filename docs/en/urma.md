@@ -190,6 +190,12 @@ handshake to advertise that version. If either side cannot agree on a version,
 the connection uses TCP before any RPC data is sent. Current UMDK providers
 without ordered balance support therefore use TCP in this mode.
 
+To validate ordered balance on hardware, exercise payload SENDs and intervening
+credit SEND_IMMs on a single Jetty. On UMDK versions that expose
+`bondp_get_cr_local_port_id()`, capture the port on each completion. Check that
+the test Jetty actually used at least two ports, the received bytes match in
+order, and credits return to their expected value.
+
 ## Coexistence with UBRing
 
 UrmaTransport is the recommended transport for **large packets and

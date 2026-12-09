@@ -176,6 +176,10 @@ bonding 支持需要 provider 扩展头文件 `urma_ubagg.h`。
 客户端通过 protobuf v3 握手通告版本。两端无法协商出共同版本时，连接会在发送
 RPC 数据前回退到 TCP。当前缺少该能力的 UMDK provider 在此模式下会使用 TCP。
 
+硬件验收时，在同一个 Jetty 上交错发送数据 SEND 和 credit SEND_IMM。
+支持 `bondp_get_cr_local_port_id()` 的 UMDK 版本可逐条记录完成所用的端口。
+验证该 Jetty 确实使用了至少两个端口、接收字节与发送顺序逐字节一致，并核对 credit。
+
 ## 与 UBRing 协同
 
 UrmaTransport 推荐用于**大包和跨节点**高吞吐路径，而 UBRing

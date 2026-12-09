@@ -240,7 +240,7 @@ private:
     // the URMA input processor, repost the recv WR, and ack. Returns bytes
     // received
     // (0 for send completions), or -1 on error (errno set).
-    ssize_t HandleCompletion(const urma_cr_t& cr);
+    ssize_t HandleCompletion(const urma_cr_t& cr, bool bonding);
 
     // Queue received bytes for InputMessenger. CQ receive completions can
     // arrive while the server is still waiting for the final TCP handshake
