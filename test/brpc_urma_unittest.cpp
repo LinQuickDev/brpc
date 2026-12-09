@@ -273,6 +273,78 @@ TEST(UrmaHandshakeTest, supported_by_urma_protocol_allowlist) {
     EXPECT_FALSE(urma::SupportedByUrma("nshead"));
 }
 
+TEST(UrmaDeviceSelectionTest, keeps_default_and_explicit_device_behavior) {
+    urma_device_t first{};
+    urma_device_t second{};
+    strcpy(first.name, "udma0");
+    strcpy(second.name, "udma1");
+    urma_device_t* devices[] = {&first, &second};
+    std::vector<urma::UrmaDeviceCandidate> ordered;
+
+    ASSERT_EQ(0, urma::OrderUrmaDeviceCandidates(devices, 2, "", "", -1, &ordered));
+    ASSERT_EQ(1u, ordered.size());
+    EXPECT_EQ(&first, ordered[0].device);
+
+    ASSERT_EQ(0, urma::OrderUrmaDeviceCandidates(devices, 2, "udma1", "", -1, &ordered));
+    ASSERT_EQ(1u, ordered.size());
+    EXPECT_EQ(&second, ordered[0].device);
+
+    EXPECT_EQ(ENODEV, urma::OrderUrmaDeviceCandidates(devices, 2, "missing", "", -1,
+                                                    &ordered));
+    EXPECT_TRUE(ordered.empty());
+}
+
+TEST(UrmaDeviceSelectionTest, prefers_same_node_and_preserves_allowlist_order) {
+    urma_device_t first{};
+    urma_device_t second{};
+    urma_device_t third{};
+    urma_device_t extra{};
+    strcpy(first.name, "bonding0");
+    strcpy(second.name, "bonding1");
+    strcpy(third.name, "udma2");
+    strcpy(extra.name, "extra");
+    urma_device_t* devices[] = {&extra, &second, &first, &third};
+    std::vector<urma::UrmaDeviceCandidate> ordered;
+    const char* candidates = "missing@1, bonding0@0, udma2@1, bonding1@1";
+
+    ASSERT_EQ(0, urma::OrderUrmaDeviceCandidates(devices, 4, "", candidates, 1, &ordered));
+    ASSERT_EQ(3u, ordered.size());
+    EXPECT_EQ(&third, ordered[0].device);
+    EXPECT_EQ(&second, ordered[1].device);
+    EXPECT_EQ(&first, ordered[2].device);
+    EXPECT_EQ(1, ordered[0].numa_node);
+
+    ASSERT_EQ(0, urma::OrderUrmaDeviceCandidates(devices, 4, "", candidates, 2, &ordered));
+    ASSERT_EQ(3u, ordered.size());
+    EXPECT_EQ(&first, ordered[0].device);
+    EXPECT_EQ(&third, ordered[1].device);
+    EXPECT_EQ(&second, ordered[2].device);
+
+    EXPECT_EQ(ENODEV, urma::OrderUrmaDeviceCandidates(devices, 4, "", "missing@1", 1,
+                                                    &ordered));
+    EXPECT_TRUE(ordered.empty());
+}
+
+TEST(UrmaDeviceSelectionTest, rejects_invalid_configuration) {
+    urma_device_t device{};
+    strcpy(device.name, "udma0");
+    urma_device_t* devices[] = {&device};
+    std::vector<urma::UrmaDeviceCandidate> ordered;
+    for (const char* list : {"udma0,", ",udma0", "udma0,,other", "@0", "udma0@",
+                             "udma0@-1", "udma0@junk", "udma0@9999999999999",
+                             "udma0@1, udma0@2"}) {
+        SCOPED_TRACE(list);
+        EXPECT_EQ(EINVAL, urma::OrderUrmaDeviceCandidates(devices, 1, "", list, 0,
+                                                        &ordered));
+        EXPECT_TRUE(ordered.empty());
+    }
+    EXPECT_EQ(EINVAL, urma::OrderUrmaDeviceCandidates(devices, 1, "udma0", "udma0", -1,
+                                                    &ordered));
+    EXPECT_EQ(EINVAL, urma::OrderUrmaDeviceCandidates(devices, 1, "", "", 0, &ordered));
+    EXPECT_EQ(EINVAL, urma::OrderUrmaDeviceCandidates(devices, 1, "", "udma0", -2,
+                                                    &ordered));
+}
+
 // ---------------------------------------------------------------------------
 // URMA mock smoke test: drives urma_init / device enumeration / context /
 // jetty / post / poll. These tests rely on mock semantics and are skipped
@@ -305,10 +377,12 @@ protected:
     }
 
     void TearDown() override {
-        if (_owns_urma_init) {
+        const bool has_registered_pool = urma::GetUrmaContext() != nullptr;
+        if (_owns_urma_init && !has_registered_pool) {
             EXPECT_EQ(URMA_SUCCESS, urma_uninit());
         }
-        urma::g_skip_urma_init = true;
+        // The pool and allocator must outlive thread-local IOBuf blocks.
+        urma::g_skip_urma_init = !has_registered_pool;
         urma::g_urma_available.store(true, butil::memory_order_relaxed);
     }
 
@@ -591,6 +665,22 @@ TEST_F(UrmaMockTest,
     urma_delete_jfce(sender_jfce);
     urma_delete_context(ctx);
     urma_free_device_list(devices);
+}
+
+TEST_F(UrmaMockTest, initializes_from_available_candidate_on_another_node) {
+    gflags::FlagSaver flags;
+    gflags::SetCommandLineOption("urma_device", "");
+    gflags::SetCommandLineOption("urma_device_candidates",
+                                 "missing_local_device@0,mock_urma_device@1");
+    gflags::SetCommandLineOption("urma_preferred_numa_node", "0");
+    gflags::SetCommandLineOption("urma_buffer_count", "256");
+    gflags::SetCommandLineOption("urma_prepared_jetty_cnt", "0");
+    urma::GlobalUrmaInitializeOrDie();
+    ASSERT_TRUE(urma::IsUrmaAvailable());
+    const urma_context_t* context = urma::GetUrmaContext();
+    ASSERT_NE(nullptr, context);
+    EXPECT_STREQ("mock_urma_device", context->dev->name);
+    EXPECT_NE(nullptr, urma::GetUrmaLocalEid());
 }
 
 #else  // BRPC_WITH_URMA

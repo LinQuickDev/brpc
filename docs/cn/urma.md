@@ -159,6 +159,8 @@ block 都由注册 segment 支撑，发送路径可直接从 IOBuf block refs �
 | `--urma_recv_zerocopy` | true | 大于 `--urma_zerocopy_min_size` 的接收零拷贝 |
 | `--urma_zerocopy_min_size` | 512 | 小于此值的接收拷贝 |
 | `--urma_device` | "" | URMA 设备名（空=首个） |
+| `--urma_device_candidates` | "" | 按顺序配置的设备白名单，逗号分隔，每项为 `设备` 或 `设备@NUMA` |
+| `--urma_preferred_numa_node` | -1 | 优先尝试标注为该 NUMA 节点的设备。`-1` 沿用名单顺序 |
 | `--urma_max_sge` | 0 | 每 WR SGE 上限（0=设备上限） |
 | `--urma_bonding_mode` | 0 | bonding 模式：0=standalone，1=active-backup，2=balance |
 | `--urma_bonding_level` | 0 | bonding 层级：0=IODIE，1=port |
@@ -171,6 +173,16 @@ block 都由注册 segment 支撑，发送路径可直接从 IOBuf block refs �
 设备名以 `bonding` 开头时，brpc 会在创建 context 后、创建 segment 和队列
 前配置 provider。默认 standalone+IODIE 配置与 UMDK 性能工具保持一致。
 bonding 支持需要 provider 扩展头文件 `urma_ubagg.h`。
+
+例如，同时设置 `--urma_device_candidates=bonding_dev_0@0,bonding_dev_1@1`
+和 `--urma_preferred_numa_node=1`，brpc 会先尝试 `bonding_dev_1`。NUMA 标注由部署方提供，
+也可用于虚拟 bonding 设备。同优先级设备沿用名单顺序。设备缺失，或查询设备、获取 EID、
+创建 context、配置 bonding 失败时，继续尝试名单中的下一项。所有候选均失败时，
+URMA 初始化失败并沿用已有的 TCP 回退。
+
+`--urma_device` 用于固定一个设备，与 `--urma_device_candidates` 二选一。
+配置非负的首选 NUMA 节点时需要设备白名单。brpc 在进程初始化时选定一个 URMA context，
+所有 URMA 连接共用该 context 及其注册缓冲池。NUMA 标注用于选设备，CPU 和内存位置由部署环境的绑定策略决定。
 
 ## 与 UBRing 协同
 
