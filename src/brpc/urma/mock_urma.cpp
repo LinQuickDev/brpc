@@ -34,6 +34,7 @@
 
 #if BRPC_WITH_URMA
 
+#include "brpc/urma/mock_urma.h"
 #include "urma_api.h"
 
 #include <algorithm>
@@ -44,11 +45,16 @@
 #include <map>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <vector>
 
 namespace {
+
+using brpc::urma::UrmaMockDeviceFailure;
+
+constexpr char kDefaultDevice[] = "mock_urma_device";
 
 struct JfcState {
     std::mutex mutex;
@@ -65,6 +71,7 @@ struct PendingRecv {
 std::shared_mutex g_rw_mutex;
 bool initialized = false;
 std::vector<urma_device_t *> device_list;
+std::map<std::string, UrmaMockDeviceFailure, std::less<>> device_failures;
 std::map<urma_context_t *, int> context_map;
 std::map<urma_jfce_t *, int> jfce_map;
 std::map<urma_jfc_t *, JfcState *> jfc_state_map;
@@ -114,7 +121,47 @@ urma_eid_info_t mock_eid_info = {
              0x0C, 0x0D, 0x0E, 0x0F, 0x10}},
     .eid_index = 0};
 
+void AddMockDevice(const char* name) {
+    auto* device = new urma_device_t{};
+    strcpy(device->name, name);
+    strcpy(device->path, "/sys/class/infiniband/mock_device");
+    device->type = URMA_TRANSPORT_UB;
+    device_list.push_back(device);
+}
+
+void PopulateMockDevices() {
+    AddMockDevice(kDefaultDevice);
+    for (const auto& entry : device_failures) {
+        if (entry.first != kDefaultDevice) {
+            AddMockDevice(entry.first.c_str());
+        }
+    }
+}
+
+UrmaMockDeviceFailure DeviceFailure(const urma_device_t* device) {
+    const auto it = device_failures.find(device->name);
+    return it == device_failures.end() ? UrmaMockDeviceFailure::kNone
+                                       : it->second;
+}
+
 }  // namespace
+
+namespace brpc {
+namespace urma {
+
+bool SetUrmaMockDeviceFailure(const char* device_name,
+                              UrmaMockDeviceFailure failure) {
+    std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
+    if (initialized || !device_name || !*device_name ||
+        strlen(device_name) >= sizeof(urma_device_t::name)) {
+        return false;
+    }
+    device_failures[device_name] = failure;
+    return true;
+}
+
+}  // namespace urma
+}  // namespace brpc
 
 extern "C" {
 
@@ -134,6 +181,7 @@ urma_status_t urma_uninit(void) {
         delete device;
     }
     device_list.clear();
+    device_failures.clear();
     context_map.clear();
     jfce_map.clear();
     for (auto &kv : jfc_state_map) {
@@ -174,13 +222,7 @@ urma_device_t **urma_get_device_list(int *num_devices) {
             return nullptr;
         }
         if (device_list.empty()) {
-            urma_device_t *device = new urma_device_t;
-            strcpy(device->name, "mock_urma_device");
-            strcpy(device->path, "/sys/class/infiniband/mock_device");
-            device->type = URMA_TRANSPORT_UB;
-            device->ops = nullptr;
-            device->sysfs_dev = nullptr;
-            device_list.push_back(device);
+            PopulateMockDevices();
         }
         *num_devices = device_list.size();
         urma_device_t **devices = new urma_device_t *[device_list.size()];
@@ -212,13 +254,7 @@ urma_device_t *urma_get_device_by_name(char *dev_name) {
             return nullptr;
         }
         if (device_list.empty()) {
-            auto *device = new urma_device_t;
-            strcpy(device->name, "mock_urma_device");
-            strcpy(device->path, "/sys/class/infiniband/mock_device");
-            device->type = URMA_TRANSPORT_UB;
-            device->ops = nullptr;
-            device->sysfs_dev = nullptr;
-            device_list.push_back(device);
+            PopulateMockDevices();
         }
         for (auto device : device_list) {
             if (strcmp(device->name, dev_name) == 0) {
@@ -252,9 +288,17 @@ urma_eid_info_t *urma_get_eid_list(urma_device_t *device, uint32_t *eid_cnt) {
     if (!device || !eid_cnt) {
         return nullptr;
     }
+    std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
+    if (DeviceFailure(device) == UrmaMockDeviceFailure::kEidLookup) {
+        *eid_cnt = 0;
+        return nullptr;
+    }
     *eid_cnt = 1;
     auto *eid_list = new urma_eid_info_t[1];
     memcpy(eid_list, &mock_eid_info, sizeof(urma_eid_info_t));
+    if (strcmp(device->name, kDefaultDevice) != 0) {
+        eid_list[0].eid.raw[0] = 0x11;
+    }
     return eid_list;
 }
 
@@ -266,7 +310,8 @@ void urma_free_eid_list(urma_eid_info_t *eid_list) {
 
 urma_context_t *urma_create_context(urma_device_t *device, uint32_t eid_index) {
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
-    if (!device) {
+    if (!device ||
+        DeviceFailure(device) == UrmaMockDeviceFailure::kContextCreation) {
         return nullptr;
     }
     urma_context_t *ctx = new urma_context_t;

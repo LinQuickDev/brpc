@@ -23,6 +23,10 @@
 #if BRPC_WITH_URMA
 #include "brpc/urma/urma_helper.h"
 
+#ifdef BRPC_URMA_DEVICE_FAILURE_TESTS
+#include "brpc/urma/mock_urma.h"
+#endif
+
 namespace brpc {
 namespace urma {
 namespace {
@@ -134,6 +138,61 @@ TEST(UrmaDeviceSelectionTest, initializes_from_available_candidate_on_another_no
     EXPECT_STREQ("mock_urma_device", context->dev->name);
     EXPECT_NE(nullptr, GetUrmaLocalEid());
 }
+
+#ifdef BRPC_URMA_DEVICE_FAILURE_TESTS
+class UrmaDeviceFailureTest : public testing::Test {
+protected:
+    void SetUp() override {
+        gflags::SetCommandLineOption("urma_device", "");
+        gflags::SetCommandLineOption("urma_device_candidates",
+                                     "mock_urma_device@0,mock_urma_preferred@1");
+        gflags::SetCommandLineOption("urma_preferred_numa_node", "1");
+        gflags::SetCommandLineOption("urma_buffer_count", "256");
+        gflags::SetCommandLineOption("urma_prepared_jetty_cnt", "0");
+    }
+
+    void ExpectFallbackDevice() {
+        ASSERT_TRUE(IsUrmaAvailable());
+        const urma_context_t* context = GetUrmaContext();
+        ASSERT_NE(nullptr, context);
+        ASSERT_NE(nullptr, context->dev);
+        EXPECT_STREQ("mock_urma_device", context->dev->name);
+        const urma_eid_t* eid = GetUrmaLocalEid();
+        ASSERT_NE(nullptr, eid);
+        EXPECT_EQ(0x01, eid->raw[0]);
+    }
+
+private:
+    gflags::FlagSaver _flags;
+};
+
+// CTest enables each case in its own process. URMA startup runs once per
+// process, and unfiltered runs of this binary also include the startup test above.
+TEST_F(UrmaDeviceFailureTest, DISABLED_falls_back_when_preferred_eid_lookup_fails) {
+    ASSERT_TRUE(SetUrmaMockDeviceFailure("mock_urma_preferred",
+                                         UrmaMockDeviceFailure::kEidLookup));
+    GlobalUrmaInitializeOrDie();
+    ExpectFallbackDevice();
+}
+
+TEST_F(UrmaDeviceFailureTest, DISABLED_falls_back_when_preferred_context_creation_fails) {
+    ASSERT_TRUE(SetUrmaMockDeviceFailure("mock_urma_preferred",
+                                         UrmaMockDeviceFailure::kContextCreation));
+    GlobalUrmaInitializeOrDie();
+    ExpectFallbackDevice();
+}
+
+TEST_F(UrmaDeviceFailureTest, DISABLED_leaves_urma_unavailable_when_all_candidates_fail) {
+    ASSERT_TRUE(SetUrmaMockDeviceFailure("mock_urma_preferred",
+                                         UrmaMockDeviceFailure::kEidLookup));
+    ASSERT_TRUE(SetUrmaMockDeviceFailure("mock_urma_device",
+                                         UrmaMockDeviceFailure::kContextCreation));
+    GlobalUrmaInitializeOrDie();
+    EXPECT_FALSE(IsUrmaAvailable());
+    EXPECT_EQ(nullptr, GetUrmaContext());
+    EXPECT_EQ(nullptr, GetUrmaLocalEid());
+}
+#endif
 
 }  // namespace
 }  // namespace urma
