@@ -24,7 +24,21 @@
 #include "brpc/urma/urma_helper.h"
 
 #ifdef BRPC_URMA_DEVICE_FAILURE_TESTS
+#include <cstddef>
+#include <string>
+
+#include <linux/tcp.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
+#include "brpc/channel.h"
+#include "brpc/closure_guard.h"
+#include "brpc/controller.h"
+#include "brpc/details/controller_private_accessor.h"
+#include "brpc/server.h"
+#include "brpc/socket.h"
 #include "brpc/urma/mock_urma.h"
+#include "echo.pb.h"
 #endif
 
 namespace brpc {
@@ -182,15 +196,59 @@ TEST_F(UrmaDeviceFailureTest, DISABLED_falls_back_when_preferred_context_creatio
     ExpectFallbackDevice();
 }
 
-TEST_F(UrmaDeviceFailureTest, DISABLED_leaves_urma_unavailable_when_all_candidates_fail) {
+TEST_F(UrmaDeviceFailureTest, DISABLED_first_rpc_uses_tcp_when_all_candidates_fail) {
     ASSERT_TRUE(SetUrmaMockDeviceFailure("mock_urma_preferred",
                                          UrmaMockDeviceFailure::kEidLookup));
     ASSERT_TRUE(SetUrmaMockDeviceFailure("mock_urma_device",
                                          UrmaMockDeviceFailure::kContextCreation));
-    GlobalUrmaInitializeOrDie();
+
+    class EchoService : public ::test::EchoService {
+        void Echo(google::protobuf::RpcController* controller,
+                  const ::test::EchoRequest* request,
+                  ::test::EchoResponse* response,
+                  google::protobuf::Closure* done) override {
+            ClosureGuard done_guard(done);
+            auto* cntl = static_cast<Controller*>(controller);
+            Socket* socket = ControllerPrivateAccessor(cntl).get_sending_socket();
+            struct tcp_info info{};
+            socklen_t size = sizeof(info);
+            // The request is larger than transport control messages. Check
+            // that the kernel TCP socket received at least its payload size.
+            if (!socket || getsockopt(socket->fd(), IPPROTO_TCP, TCP_INFO,
+                                      &info, &size) != 0 ||
+                size < offsetof(struct tcp_info, tcpi_bytes_received) +
+                           sizeof(info.tcpi_bytes_received) ||
+                info.tcpi_bytes_received < request->message().size()) {
+                cntl->SetFailed("First RPC payload was not received over TCP");
+                return;
+            }
+            response->set_message(request->message());
+        }
+    } service;
+    Server server;
+    ASSERT_EQ(0, server.AddService(&service, SERVER_DOESNT_OWN_SERVICE));
+    ServerOptions server_options;
+    server_options.socket_mode = SOCKET_MODE_URMA;
+    ASSERT_EQ(0, server.Start("127.0.0.1:0", &server_options));
     EXPECT_FALSE(IsUrmaAvailable());
     EXPECT_EQ(nullptr, GetUrmaContext());
     EXPECT_EQ(nullptr, GetUrmaLocalEid());
+
+    ChannelOptions options;
+    options.protocol = "baidu_std";
+    options.socket_mode = SOCKET_MODE_URMA;
+    options.max_retry = 0;
+    Channel channel;
+    ASSERT_EQ(0, channel.Init(server.listen_address(), &options));
+    Controller cntl;
+    ::test::EchoRequest request;
+    ::test::EchoResponse response;
+    request.set_message(std::string(4096, 't'));
+    ::test::EchoService::Stub(&channel).Echo(&cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    EXPECT_EQ(request.message(), response.message());
+    server.Stop(0);
+    server.Join();
 }
 #endif
 

@@ -364,7 +364,7 @@ if(WITH_URMA AND BRPC_URMA_TEST_USE_MOCK)
     foreach(URMA_CASE
             falls_back_when_preferred_eid_lookup_fails
             falls_back_when_preferred_context_creation_fails
-            leaves_urma_unavailable_when_all_candidates_fail)
+            first_rpc_uses_tcp_when_all_candidates_fail)
         add_test(NAME brpc_urma_device_selection_unittest.${URMA_CASE}
             COMMAND brpc_urma_device_selection_unittest
                 --gtest_also_run_disabled_tests
