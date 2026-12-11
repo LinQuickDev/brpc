@@ -74,6 +74,11 @@ static const size_t HELLO_ACK_LEN = 4;
 static const uint32_t HELLO_ACK_URMA_OK = 0x1;
 static const size_t IOBUF_BLOCK_HEADER_LEN = sizeof(butil::IOBuf::Block);
 
+// UMDK bondp_set_cr_port_idx() uses the virtual Jetty ID field (bits 22 to 37)
+// after converting the physical CR. Older bonding providers clear that field.
+// Keep the other bits so malformed receive credits still fail validation.
+static constexpr uint64_t BONDP_CR_PORT_MASK = UINT64_C(0xffff) << 22;
+
 // ---- Globals: prepared jetty pool + poller groups ----
 struct PreparedJetty {
     UrmaResource* res;
@@ -176,12 +181,12 @@ void UrmaEndpoint::Reset() {
     _sq_window_size.store(0, butil::memory_order_relaxed);
     _new_rq_wrs.store(0, butil::memory_order_relaxed);
     _sq_imm_window_size = 0;
-    _sq_current = 0;
-    _sq_sent = 0;
-    _rq_received = 0;
+    _sq_next_wr_id.store(1, butil::memory_order_relaxed);
+    _sq_reclaim_wr_id = 1;
     _pending_received_bytes.store(0, butil::memory_order_relaxed);
     _input_processor.Reset();
     _sbuf.clear();
+    _sq_completed.clear();
     _rbuf.clear();
     _rbuf_data.clear();
     _read_butex->store(0, butil::memory_order_relaxed);
@@ -308,6 +313,9 @@ void UrmaEndpoint::FillLocalHelloV3(UrmaHello* out) const {
     out->set_seg_va(p.seg_va);
     out->set_seg_len(p.seg_len);
     out->set_seg_token_id(p.seg_token_id);
+    if (_resource && _resource->ordered_bonding_version != 0) {
+        out->set_ordered_bonding_version(_resource->ordered_bonding_version);
+    }
 }
 
 int UrmaEndpoint::WriteHelloV3(const UrmaHello& msg) {
@@ -375,6 +383,7 @@ int UrmaEndpoint::ReadAndParseHelloV3(ParsedHello* out, bool* negotiated) {
     out->seg_va = msg.seg_va();
     out->seg_len = msg.seg_len();
     out->seg_token_id = msg.seg_token_id();
+    out->ordered_bonding_version = msg.ordered_bonding_version();
     if (!ValidHello(*out)) {
         return 0;
     }
@@ -467,6 +476,7 @@ int UrmaEndpoint::AllocateResources() {
     }
 
     _sbuf.resize(_sq_size - RESERVED_WR_NUM);
+    _sq_completed.resize(_sbuf.size(), 0);
     _rbuf.resize(_rq_size);
     _rbuf_data.resize(_rq_size, nullptr);
 
@@ -693,7 +703,7 @@ ssize_t UrmaEndpoint::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
     ssize_t total_len = 0;
     while (current < ndata) {
         uint16_t remote_wnd = _remote_rq_window_size.load(butil::memory_order_relaxed);
-        uint16_t sq_wnd = _sq_window_size.load(butil::memory_order_relaxed);
+        uint16_t sq_wnd = _sq_window_size.load(butil::memory_order_acquire);
         if (remote_wnd == 0 || sq_wnd == 0) {
             if (total_len > 0) {
                 break;
@@ -701,7 +711,9 @@ ssize_t UrmaEndpoint::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
             errno = EAGAIN;
             return -1;
         }
-        butil::IOBuf* to = &_sbuf[_sq_current];
+        const uint64_t wr_id = _sq_next_wr_id.load(butil::memory_order_relaxed);
+        const size_t sq_slot = (wr_id - 1) % _sbuf.size();
+        butil::IOBuf* to = &_sbuf[sq_slot];
         size_t sge_index = 0;
         size_t this_len = 0;
         size_t max_len = _remote_recv_block_size > 0
@@ -733,12 +745,15 @@ ssize_t UrmaEndpoint::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
         // Piggybacking credits turns every payload into SEND_IMM and can
         // produce asymmetric completions with the bonding provider.
         wr.opcode = URMA_OPC_SEND;
+        if (_resource->ordered_bonding_version != 0) {
+            wr.flag.bs.place_order = URMA_STRONG_ORDER;
+            wr.flag.bs.comp_order = 1;
+        }
         wr.flag.bs.complete_enable = 1;
         wr.tjetty = _resource->remote_jetty;
         wr.send.src = sg;
-        wr.user_ctx = 1;
+        wr.user_ctx = wr_id;
         urma_jfs_wr_t* bad_wr = nullptr;
-        const uint16_t sq_slot = _sq_current;
         const uint32_t local_jetty_id = _resource->jetty->jetty_id.id;
         const uint32_t remote_jetty_id = _resource->remote_jetty->id.id;
 
@@ -750,9 +765,11 @@ ssize_t UrmaEndpoint::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
         // connection.
         _remote_rq_window_size.fetch_sub(1, butil::memory_order_relaxed);
         _sq_window_size.fetch_sub(1, butil::memory_order_relaxed);
+        _sq_next_wr_id.store(wr_id + 1, butil::memory_order_release);
         int rc = urma_post_jetty_send_wr(_resource->jetty, &wr, &bad_wr);
         if (rc != URMA_SUCCESS) {
             const int provider_errno = errno;
+            _sq_next_wr_id.store(wr_id, butil::memory_order_release);
             _remote_rq_window_size.fetch_add(1, butil::memory_order_relaxed);
             _sq_window_size.fetch_add(1, butil::memory_order_relaxed);
             LOG(WARNING) << "urma_post_jetty_send_wr failed: " << rc
@@ -773,7 +790,6 @@ ssize_t UrmaEndpoint::CutFromIOBufList(butil::IOBuf** from, size_t ndata) {
             errno = rc;
             return -1;
         }
-        _sq_current = (_sq_current + 1) % (_sq_size - RESERVED_WR_NUM);
         total_len += static_cast<ssize_t>(this_len);
     }
     return total_len;
@@ -788,7 +804,22 @@ bool UrmaEndpoint::IsWritable() const {
 // Recv path.
 // ============================================================================
 
-int UrmaEndpoint::DoPostRecv(void* block, size_t block_size) {
+int UrmaEndpoint::PostRecv(uint16_t slot, bool replace_buffer) {
+    const size_t block_size = GetUrmaRecvBlockSize();
+    void*& block = _rbuf_data[slot];
+    if (replace_buffer || block == nullptr) {
+        _rbuf[slot].clear();
+        block = nullptr;
+        butil::IOBufAsZeroCopyOutputStream stream(
+            &_rbuf[slot], block_size + IOBUF_BLOCK_HEADER_LEN);
+        int size = 0;
+        if (!stream.Next(&block, &size) || !block ||
+            size < static_cast<int>(block_size)) {
+            block = nullptr;
+            errno = ENOMEM;
+            return -1;
+        }
+    }
     urma_target_seg_t* tseg = GetPoolSegFor(block);
     if (!tseg) {
         errno = ERDMAMEM;
@@ -797,7 +828,7 @@ int UrmaEndpoint::DoPostRecv(void* block, size_t block_size) {
     urma_sge_t sge{reinterpret_cast<uint64_t>(block),
                    static_cast<uint32_t>(block_size), tseg, nullptr};
     urma_sg_t sg{&sge, 1};
-    urma_jfr_wr_t wr{sg, 0, nullptr};
+    urma_jfr_wr_t wr{sg, static_cast<uint64_t>(slot) + 1, nullptr};
     urma_jfr_wr_t* bad = nullptr;
     // Use the shared-JFR path on every device, including bonding. The bonding
     // provider owns physical receive scheduling for the JFR; a local
@@ -821,44 +852,11 @@ int UrmaEndpoint::DoPostRecv(void* block, size_t block_size) {
     return 0;
 }
 
-int UrmaEndpoint::PostRecv(uint32_t num, bool zerocopy) {
-    for (uint32_t i = 0; i < num; ++i) {
-        size_t block_size = GetUrmaRecvBlockSize();
-        if (zerocopy) {
-            _rbuf[_rq_received].clear();
-            butil::IOBufAsZeroCopyOutputStream zcis(
-                &_rbuf[_rq_received], block_size + IOBUF_BLOCK_HEADER_LEN);
-            void* data = nullptr;
-            int size = 0;
-            if (!zcis.Next(&data, &size) || !data ||
-                size < static_cast<int>(block_size)) {
-                errno = ENOMEM;
-                return -1;
-            }
-            _rbuf_data[_rq_received] = data;
-            if (DoPostRecv(data, block_size) < 0) {
-                return -1;
-            }
-        } else {
-            if (_rbuf_data[_rq_received] == nullptr) {
-                _rbuf[_rq_received].clear();
-                butil::IOBufAsZeroCopyOutputStream zcos(
-                    &_rbuf[_rq_received],
-                    block_size + IOBUF_BLOCK_HEADER_LEN);
-                void* data = nullptr;
-                int size = 0;
-                if (!zcos.Next(&data, &size) || !data ||
-                    size < static_cast<int>(block_size)) {
-                    errno = ENOMEM;
-                    return -1;
-                }
-                _rbuf_data[_rq_received] = data;
-            }
-            if (DoPostRecv(_rbuf_data[_rq_received], block_size) < 0) {
-                return -1;
-            }
+int UrmaEndpoint::PostInitialReceives() {
+    for (uint16_t slot = 0; slot < _rq_size; ++slot) {
+        if (PostRecv(slot, false) < 0) {
+            return -1;
         }
-        _rq_received = (_rq_received + 1) % _rq_size;
     }
     return 0;
 }
@@ -880,6 +878,10 @@ int UrmaEndpoint::SendImm(uint32_t imm) {
     urma_jfs_wr_t wr{};
     std::memset(&wr, 0, sizeof(wr));
     wr.opcode = URMA_OPC_SEND_IMM;
+    if (_resource->ordered_bonding_version != 0) {
+        wr.flag.bs.place_order = URMA_STRONG_ORDER;
+        wr.flag.bs.comp_order = 1;
+    }
     wr.flag.bs.complete_enable = 1;
     wr.flag.bs.solicited_enable = 1;
     wr.tjetty = _resource->remote_jetty;
@@ -924,8 +926,7 @@ int UrmaEndpoint::SendAck(int num) {
     return 0;
 }
 
-ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr) {
-    bool zerocopy = FLAGS_urma_recv_zerocopy;
+ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr, bool bonding) {
     if (cr.status != URMA_CR_SUCCESS) {
         LOG(WARNING) << "URMA completion failed, status=" << cr.status;
         errno = EIO;
@@ -949,11 +950,39 @@ ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr) {
             SendAck(0);
             return 0;
         }
-        uint16_t wnd = 1;  // We signal every WR (complete_enable=1).
+        const uint64_t wr_id = cr.user_ctx;
+        if (wr_id < _sq_reclaim_wr_id ||
+            wr_id >= _sq_next_wr_id.load(butil::memory_order_acquire)) {
+            LOG(WARNING) << "Invalid URMA send completion WR ID: " << wr_id;
+            errno = EPROTO;
+            return -1;
+        }
+        const size_t slot = (wr_id - 1) % _sbuf.size();
+        if (_sq_completed[slot]) {
+            LOG(WARNING) << "Duplicate URMA send completion WR ID: " << wr_id;
+            errno = EPROTO;
+            return -1;
+        }
+        _sbuf[slot].clear();
+        _sq_completed[slot] = 1;
+
+        // The writer allocates from the ring in ID order. A completed slot
+        // behind an unfinished WR cannot make the next ring slot reusable.
+        uint16_t wnd = 0;
+        size_t head = (_sq_reclaim_wr_id - 1) % _sbuf.size();
+        while (_sq_completed[head]) {
+            _sq_completed[head] = 0;
+            ++_sq_reclaim_wr_id;
+            ++wnd;
+            head = (head + 1) % _sbuf.size();
+        }
+        if (wnd == 0) {
+            return 0;
+        }
         uint16_t old =
             _sq_window_size.load(butil::memory_order_relaxed);
         while (true) {
-            if (old >= _local_window_capacity) {
+            if (wnd > _local_window_capacity - old) {
                 LOG(WARNING)
                     << "URMA send completion exceeds SQ window: old=" << old
                     << " increment=" << wnd
@@ -965,15 +994,10 @@ ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr) {
             }
             if (_sq_window_size.compare_exchange_weak(
                     old, static_cast<uint16_t>(old + wnd),
-                    butil::memory_order_relaxed)) {
+                    butil::memory_order_release)) {
                 break;
             }
         }
-        for (uint16_t i = 0; i < wnd; ++i) {
-            _sbuf[_sq_sent].clear();
-            _sq_sent = (_sq_sent + 1) % (_sq_size - RESERVED_WR_NUM);
-        }
-        butil::subtle::MemoryBarrier();
         if (_remote_rq_window_size.load(butil::memory_order_relaxed) >=
             _local_window_capacity / 8) {
             _socket->WakeAsEpollOut();
@@ -981,13 +1005,28 @@ ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr) {
         return 0;
     }
     // Recv completion.
-    if (cr.opcode == URMA_CR_OPC_SEND_WITH_IMM && cr.imm_data > 0) {
-        if (cr.imm_data > _local_window_capacity) {
-            LOG(WARNING) << "Invalid URMA receive credit: " << cr.imm_data;
+    if (cr.user_ctx == 0 || cr.user_ctx > _rbuf_data.size() ||
+        _rbuf_data[cr.user_ctx - 1] == nullptr) {
+        LOG(WARNING) << "Invalid URMA receive completion WR ID: " << cr.user_ctx;
+        errno = EPROTO;
+        return -1;
+    }
+    const uint16_t slot = static_cast<uint16_t>(cr.user_ctx - 1);
+    if (cr.completion_len > GetUrmaRecvBlockSize()) {
+        LOG(WARNING) << "URMA completion exceeds receive buffer: "
+                     << cr.completion_len;
+        errno = EPROTO;
+        return -1;
+    }
+    const uint64_t credit = bonding ? cr.imm_data & ~BONDP_CR_PORT_MASK : cr.imm_data;
+    if (cr.opcode == URMA_CR_OPC_SEND_WITH_IMM && credit > 0) {
+        if (credit > _local_window_capacity) {
+            LOG(WARNING) << "Invalid URMA receive credit: " << credit
+                         << " raw_imm=" << cr.imm_data;
             errno = EPROTO;
             return -1;
         }
-        const uint16_t acks = static_cast<uint16_t>(cr.imm_data);
+        const uint16_t acks = static_cast<uint16_t>(credit);
         uint16_t old =
             _remote_rq_window_size.load(butil::memory_order_relaxed);
         while (true) {
@@ -996,7 +1035,7 @@ ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr) {
                     << "URMA receive credit exceeds window: old=" << old
                     << " credit=" << acks
                     << " capacity=" << _local_window_capacity
-                    << " imm=" << cr.imm_data
+                    << " raw_imm=" << cr.imm_data
                     << " remote_window_capacity="
                     << _remote_window_capacity
                     << " on " << _socket->description();
@@ -1017,22 +1056,17 @@ ssize_t UrmaEndpoint::HandleCompletion(const urma_cr_t& cr) {
         errno = EPROTO;
         return -1;
     }
-    if (cr.completion_len > GetUrmaRecvBlockSize()) {
-        LOG(WARNING) << "URMA completion exceeds receive buffer: "
-                     << cr.completion_len;
-        errno = EPROTO;
-        return -1;
+    const bool zerocopy = FLAGS_urma_recv_zerocopy && cr.completion_len > 0 &&
+        cr.completion_len >= static_cast<uint32_t>(FLAGS_urma_zerocopy_min_size);
+    if (cr.completion_len > 0) {
+        butil::IOPortal& read_buf = _input_processor.read_buf();
+        if (zerocopy) {
+            _rbuf[slot].cutn(&read_buf, cr.completion_len);
+        } else {
+            read_buf.append(_rbuf_data[slot], cr.completion_len);
+        }
     }
-    if (cr.completion_len < static_cast<uint32_t>(FLAGS_urma_zerocopy_min_size)) {
-        zerocopy = false;
-    }
-    butil::IOPortal& read_buf = _input_processor.read_buf();
-    if (zerocopy) {
-        _rbuf[_rq_received].cutn(&read_buf, cr.completion_len);
-    } else {
-        read_buf.append(_rbuf_data[_rq_received], cr.completion_len);
-    }
-    if (PostRecv(1, zerocopy) < 0) {
+    if (PostRecv(slot, zerocopy) < 0) {
         return -1;
     }
     if (cr.completion_len > 0) {
@@ -1093,6 +1127,7 @@ void UrmaEndpoint::PollCq(Socket* m) {
     }
 
     const bool event_mode = !FLAGS_urma_use_polling;
+    const bool bonding = IsUrmaBondingDevice();
     int progress = Socket::PROGRESS_INIT;
     while (true) {
         urma_jfc_t* event_jfc = nullptr;
@@ -1127,7 +1162,7 @@ void UrmaEndpoint::PollCq(Socket* m) {
                     if (s->Failed()) {
                         return ECANCELED;
                     }
-                    const ssize_t nr = ep->HandleCompletion(crs[i]);
+                    const ssize_t nr = ep->HandleCompletion(crs[i], bonding);
                     if (nr < 0) {
                         return errno ? errno : EIO;
                     }
@@ -1267,9 +1302,9 @@ void UrmaEndpoint::OnNewDataFromTcp(Socket* m) {
 }
 
 inline void UrmaEndpoint::TryReadOnTcp() {
-    if (_state.load(butil::memory_order_acquire) == FALLBACK_TCP) {
-        InputMessenger::OnNewMessages(_socket);
-    }
+    // The event owner may already be consuming the first TCP frame.
+    Socket::OnInputEvent(reinterpret_cast<void*>(_socket->id()), 0,
+                         BTHREAD_ATTR_NORMAL);
 }
 
 static void TryReadOnTcpDuringUrmaEst(Socket* socket) {
@@ -1342,9 +1377,18 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
+    const bool balance = RequiresOrderedUrmaBonding();
+    const uint32_t local_order = ep->_resource->ordered_bonding_version;
+    if (balance && local_order != ORDERED_BONDING_V1) {
+        // No hello was sent, so the server can read the first TCP RPC normally.
+        LOG_EVERY_SECOND(WARNING) << "URMA bonding provider has not enabled "
+                                     "ordered balance; falling back to TCP";
+        ep->FallbackToTcp(tp, true);
+        return nullptr;
+    }
     // Prepost the shared JFR before sending the client hello so the peer sees
     // a ready receive queue as soon as its import completes.
-    if (ep->PostRecv(ep->_rq_size, FLAGS_urma_recv_zerocopy) < 0) {
+    if (ep->PostInitialReceives() < 0) {
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
@@ -1365,6 +1409,19 @@ void* UrmaEndpoint::ProcessHandshakeAtClient(void* arg) {
         return nullptr;
     }
     if (!negotiated) {
+        ep->FallbackToTcp(tp, true);
+        return nullptr;
+    }
+    if (!CanNegotiateOrderedBonding(balance, local_order,
+                                    remote.ordered_bonding_version)) {
+        // A valid server hello leaves the server waiting for the final ACK.
+        // Decline before the client writer starts sending TCP application data.
+        uint32_t flags_be = 0;
+        ep->_state = C_ACK_SEND;
+        if (ep->WriteToFd(&flags_be, HELLO_ACK_LEN) < 0) {
+            ep->FailHandshake(tp, errno ? errno : EIO, "send disabled client ack");
+            return nullptr;
+        }
         ep->FallbackToTcp(tp, true);
         return nullptr;
     }
@@ -1426,9 +1483,25 @@ void* UrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
         ep->FailHandshake(tp, saved_errno, "allocate server resources");
         return nullptr;
     }
+    if (!CanNegotiateOrderedBonding(RequiresOrderedUrmaBonding(),
+                                    ep->_resource->ordered_bonding_version,
+                                    remote.ordered_bonding_version)) {
+        // A disabled hello is the fallback signal for legacy v2 and v3 clients.
+        // Keep ownership of the TCP reader until the response is written.
+        LOG_EVERY_SECOND(WARNING) << "URMA peers do not share an enabled "
+                                     "ordered bonding version; falling back to TCP";
+        tp->_urma_state = UrmaTransport::URMA_OFF;
+        ep->_state = S_HELLO_SEND;
+        if (hs->SendLocalHello() < 0) {
+            ep->FailHandshake(tp, errno ? errno : EIO, "send disabled server hello");
+            return nullptr;
+        }
+        ep->FallbackToTcp(tp, true);
+        return nullptr;
+    }
     const bool bonding = IsUrmaBondingDevice();
     if (!bonding &&
-        ep->PostRecv(ep->_rq_size, FLAGS_urma_recv_zerocopy) < 0) {
+        ep->PostInitialReceives() < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "post server receives");
         return nullptr;
@@ -1441,7 +1514,7 @@ void* UrmaEndpoint::ProcessHandshakeAtServer(void* arg) {
         return nullptr;
     }
     if (bonding &&
-        ep->PostRecv(ep->_rq_size, FLAGS_urma_recv_zerocopy) < 0) {
+        ep->PostInitialReceives() < 0) {
         const int saved_errno = errno ? errno : EIO;
         ep->FailHandshake(tp, saved_errno, "post server receives");
         return nullptr;
