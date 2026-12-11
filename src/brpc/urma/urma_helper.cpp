@@ -26,9 +26,11 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <new>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,6 +42,8 @@
 #include "butil/logging.h"
 #include "butil/macros.h"
 #include "butil/scoped_lock.h"
+#include "butil/strings/string_number_conversions.h"
+#include "butil/strings/string_util.h"
 #include "butil/synchronization/lock.h"
 
 #include "urma_api.h"
@@ -79,7 +83,13 @@ DEFINE_int32(urma_zerocopy_min_size, 512,
              "Receives smaller than this many bytes are copied (not zero-copy)");
 
 DEFINE_string(urma_device, "",
-              "The name of the URMA device to use. Empty means the first one.");
+              "Pin URMA to this exact device. With no candidates, empty means the first device.");
+DEFINE_string(urma_device_candidates, "",
+              "Ordered URMA device allowlist: name[@NUMA],name[@NUMA]. "
+              "Use instead of --urma_device.");
+DEFINE_int32(urma_preferred_numa_node, -1,
+             "Prefer configured URMA candidates on this NUMA node. "
+             "-1 keeps the configured order.");
 DEFINE_int32(urma_max_sge, 0,
              "Max SGEs per WR. 0 means the device maximum.");
 DEFINE_int32(urma_bonding_mode, 0,
@@ -112,7 +122,6 @@ butil::atomic<bool> g_urma_available(false);
 // Global URMA state (single device / single context chosen at init time).
 // ============================================================================
 
-static urma_device_t* g_device = nullptr;
 static urma_context_t* g_context = nullptr;
 static urma_eid_t g_local_eid{};
 static bool g_has_local_eid = false;
@@ -182,18 +191,7 @@ union urma_tp_type_en TpTypeCapability(urma_tp_type_t tp_type) {
     return capability;
 }
 
-bool ConfigureBondingMode(const std::string& device_name) {
-    const char* context_device_name =
-        g_context != nullptr && g_context->dev != nullptr
-            ? g_context->dev->name
-            : nullptr;
-    g_is_bonding_device =
-        IsBondingDeviceName(device_name.c_str()) ||
-        IsBondingDeviceName(context_device_name);
-    if (!g_is_bonding_device) {
-        return true;
-    }
-
+bool ConfigureBondingMode(urma_context_t* context, const char* device_name) {
 #if BRPC_URMA_HAS_BONDING_EXT
     if (FLAGS_urma_bonding_mode < 0 ||
         FLAGS_urma_bonding_mode >= BONDP_BONDING_MODE_MAX ||
@@ -217,7 +215,7 @@ bool ConfigureBondingMode(const std::string& device_name) {
     ctl_in.len = static_cast<uint32_t>(sizeof(bond_in));
     ctl_in.opcode = BONDP_USER_CTL_SET_BONDING_MODE;
     urma_user_ctl_out_t ctl_out{};
-    const urma_status_t status = urma_user_ctl(g_context, &ctl_in, &ctl_out);
+    const urma_status_t status = urma_user_ctl(context, &ctl_in, &ctl_out);
     if (status != URMA_SUCCESS) {
         LOG(ERROR) << "urma_user_ctl(SET_BONDING_MODE) failed: status="
                    << status << " device=" << device_name
@@ -229,6 +227,7 @@ bool ConfigureBondingMode(const std::string& device_name) {
     }
     return true;
 #else
+    (void)context;
     LOG(ERROR) << "URMA bonding device " << device_name
                << " requires provider header urma_ubagg.h";
     errno = ENOTSUP;
@@ -236,7 +235,109 @@ bool ConfigureBondingMode(const std::string& device_name) {
 #endif
 }
 
+bool OpenUrmaDevice(urma_device_t* device) {
+    urma_device_attr_t attr{};
+    if (urma_query_device(device, &attr) != URMA_SUCCESS) {
+        LOG(WARNING) << "Failed to query URMA device " << device->name;
+        return false;
+    }
+
+    uint32_t eid_count = 0;
+    urma_eid_info_t* eids = urma_get_eid_list(device, &eid_count);
+    if (!eids || eid_count == 0) {
+        LOG(WARNING) << "No usable EID for URMA device " << device->name;
+        urma_free_eid_list(eids);
+        return false;
+    }
+    const urma_eid_info_t local = eids[0];
+    urma_free_eid_list(eids);
+    urma_context_t* context = urma_create_context(device, local.eid_index);
+    if (!context) {
+        LOG(WARNING) << "Failed to create URMA context for " << device->name;
+        return false;
+    }
+
+    // Bonding mode must be set before creating segments, JFCs or JFRs.
+    const bool bonding = IsBondingDeviceName(device->name) ||
+        (context->dev && IsBondingDeviceName(context->dev->name));
+    if (bonding && !ConfigureBondingMode(context, device->name)) {
+        urma_delete_context(context);
+        return false;
+    }
+
+    g_context = context;
+    g_device_attr = attr;
+    // Advertise the EID that was used to create this context.
+    g_local_eid = local.eid;
+    g_has_local_eid = true;
+    g_is_bonding_device = bonding;
+    return true;
+}
+
 }  // namespace
+
+int OrderUrmaDeviceCandidates(urma_device_t* const* devices, int count,
+                             const std::string& device_name,
+                             const std::string& candidate_list,
+                             int preferred_numa_node,
+                             std::vector<UrmaDeviceCandidate>* ordered) {
+    ordered->clear();
+    if (preferred_numa_node < -1 ||
+        (!device_name.empty() && !candidate_list.empty()) ||
+        (preferred_numa_node >= 0 && candidate_list.empty())) {
+        return EINVAL;
+    }
+    if (candidate_list.empty()) {
+        for (int i = 0; i < count; ++i) {
+            if (device_name.empty() || device_name == devices[i]->name) {
+                ordered->push_back({devices[i], -1});
+                return 0;
+            }
+        }
+        return ENODEV;
+    }
+
+    std::vector<UrmaDeviceCandidate> candidates;
+    std::unordered_set<std::string> seen;
+    for (size_t start = 0; start <= candidate_list.size();) {
+        const size_t end = candidate_list.find(',', start);
+        const butil::StringPiece entry =
+            butil::StringPiece(candidate_list).substr(start, end - start);
+        const size_t at = entry.find('@');
+        butil::StringPiece name;
+        butil::TrimWhitespaceASCII(entry.substr(0, at), butil::TRIM_ALL, &name);
+        int node = -1;
+        if (at != butil::StringPiece::npos) {
+            butil::StringPiece node_text;
+            butil::TrimWhitespaceASCII(entry.substr(at + 1), butil::TRIM_ALL,
+                                       &node_text);
+            if (!butil::StringToInt(node_text, &node) || node < 0) {
+                return EINVAL;
+            }
+        }
+        if (name.empty() || !seen.insert(name.as_string()).second) {
+            return EINVAL;
+        }
+        for (int i = 0; i < count; ++i) {
+            if (name == devices[i]->name) {
+                candidates.push_back({devices[i], node});
+                break;
+            }
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    if (preferred_numa_node >= 0) {
+        std::stable_partition(candidates.begin(), candidates.end(),
+                              [preferred_numa_node](const UrmaDeviceCandidate& candidate) {
+            return candidate.numa_node == preferred_numa_node;
+        });
+    }
+    ordered->swap(candidates);
+    return ordered->empty() ? ENODEV : 0;
+}
 
 // ============================================================================
 // Buffer pool: one registered segment, sliced into fixed-size buffers.
@@ -457,7 +558,6 @@ static void GlobalRelease() {
         }
         g_owns_urma_init = false;
     }
-    g_device = nullptr;
 }
 
 // ============================================================================
@@ -503,28 +603,36 @@ static bool GlobalUrmaInitializeImpl() {
         urma_free_device_list(devices);
         return false;
     }
-    urma_device_t* found = nullptr;
-    for (int i = 0; i < num_devices; ++i) {
-        if (FLAGS_urma_device.empty() ||
-            std::string(devices[i]->name) == FLAGS_urma_device) {
-            found = devices[i];
+    std::vector<UrmaDeviceCandidate> candidates;
+    const int selection_error = OrderUrmaDeviceCandidates(
+        devices, num_devices, FLAGS_urma_device, FLAGS_urma_device_candidates,
+        FLAGS_urma_preferred_numa_node, &candidates);
+    if (selection_error != 0) {
+        LOG(ERROR) << "URMA device selection failed: "
+                   << (selection_error == EINVAL ? "invalid configuration"
+                                                : "no configured device found")
+                   << ", urma_device=" << FLAGS_urma_device
+                   << ", urma_device_candidates=" << FLAGS_urma_device_candidates
+                   << ", urma_preferred_numa_node=" << FLAGS_urma_preferred_numa_node;
+        urma_free_device_list(devices);
+        errno = selection_error;
+        return false;
+    }
+    std::string device_name;
+    int device_numa_node = -1;
+    for (const auto& candidate : candidates) {
+        if (OpenUrmaDevice(candidate.device)) {
+            device_name = candidate.device->name;
+            device_numa_node = candidate.numa_node;
             break;
         }
     }
-    if (!found) {
-        LOG(ERROR) << "URMA device not found: " << FLAGS_urma_device;
-        urma_free_device_list(devices);
+    urma_free_device_list(devices);
+    if (!g_context) {
+        LOG(ERROR) << "Could not open any configured URMA device";
         return false;
     }
-    g_device = found;
 
-    const std::string device_name = found->name;
-    if (urma_query_device(found, &g_device_attr) != URMA_SUCCESS) {
-        LOG(ERROR) << "Fail to urma_query_device";
-        urma_free_device_list(devices);
-        g_device = nullptr;
-        return false;
-    }
     const int ctp_priority =
         FindUrmaPriorityForTpType(g_device_attr, URMA_CTP);
     if (ctp_priority >= 0) {
@@ -533,33 +641,6 @@ static bool GlobalUrmaInitializeImpl() {
         LOG(WARNING) << "URMA device does not report a CTP priority; "
                         "falling back to compatibility priority "
                      << static_cast<unsigned>(g_jetty_priority);
-    }
-    uint32_t eid_cnt = 0;
-    urma_eid_info_t* eids = urma_get_eid_list(found, &eid_cnt);
-    if (!eids || eid_cnt == 0) {
-        LOG(ERROR) << "Fail to urma_get_eid_list";
-        urma_free_eid_list(eids);
-        urma_free_device_list(devices);
-        g_device = nullptr;
-        return false;
-    }
-    // Retain the exact EID used to create the context and advertise it in the
-    // handshake. This matters for a bonding virtual device whose jetty can
-    // carry a provider-selected physical EID.
-    g_local_eid = eids[0].eid;
-    g_has_local_eid = true;
-    g_context = urma_create_context(found, eids[0].eid_index);
-    urma_free_eid_list(eids);
-    urma_free_device_list(devices);
-    g_device = nullptr;
-    if (!g_context) {
-        LOG(ERROR) << "Fail to urma_create_context";
-        return false;
-    }
-    // The bonding provider only accepts SET_BONDING_MODE while the context
-    // has no dependent resource. This must precede register_seg/JFC/JFR.
-    if (!ConfigureBondingMode(device_name)) {
-        return false;
     }
     uint32_t device_max_sge = g_device_attr.dev_cap.max_jfs_sge;
     if (device_max_sge == 0) {
@@ -627,6 +708,8 @@ static bool GlobalUrmaInitializeImpl() {
     // pointing into unmapped memory. The process reclaims global URMA
     // resources on exit; GlobalRelease remains available for init rollback.
     LOG(INFO) << "URMA initialized: device=" << device_name
+              << " device_numa_node=" << device_numa_node
+              << " preferred_numa_node=" << FLAGS_urma_preferred_numa_node
               << " bonding=" << g_is_bonding_device
               << " max_sge=" << g_max_sge
               << " buffer_size=" << g_pool_buffer_size

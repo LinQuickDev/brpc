@@ -354,6 +354,26 @@ foreach(BRPC_UT ${BRPC_UNITTESTS})
     add_test(NAME ${BRPC_UT_WE} COMMAND ${BRPC_UT_WE})
 endforeach()
 
+# Keep fault injection in the mock build and give each one-time URMA
+# initialization scenario a fresh process.
+get_directory_property(BRPC_URMA_TEST_USE_MOCK
+    DIRECTORY "${PROJECT_SOURCE_DIR}/src/brpc" DEFINITION URMA_USE_MOCK_ENABLED)
+if(WITH_URMA AND BRPC_URMA_TEST_USE_MOCK)
+    target_compile_definitions(brpc_urma_device_selection_unittest PRIVATE
+        BRPC_URMA_DEVICE_FAILURE_TESTS)
+    foreach(URMA_CASE
+            falls_back_when_preferred_eid_lookup_fails
+            falls_back_when_preferred_context_creation_fails
+            first_rpc_uses_tcp_when_all_candidates_fail)
+        add_test(NAME brpc_urma_device_selection_unittest.${URMA_CASE}
+            COMMAND brpc_urma_device_selection_unittest
+                --gtest_also_run_disabled_tests
+                --gtest_filter=UrmaDeviceFailureTest.DISABLED_${URMA_CASE})
+        set_tests_properties(brpc_urma_device_selection_unittest.${URMA_CASE}
+            PROPERTIES FAIL_REGULAR_EXPRESSION "Running 0 tests")
+    endforeach()
+endif()
+
 # This test includes collector.cpp and rpc_dump.cpp to control initialization
 # order. A static archive supplies the other objects without duplicate flags.
 add_executable(brpc_collector_premain_unittest brpc_collector_premain_unittest.cpp)

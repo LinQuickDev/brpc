@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 #include "bthread/types.h"
 #include "butil/atomicops.h"
@@ -35,6 +36,20 @@ namespace brpc {
 DECLARE_bool(usercode_in_coroutine);
 DECLARE_bool(usercode_in_pthread);
 namespace urma {
+
+struct UrmaDeviceCandidate {
+    urma_device_t* device;
+    int numa_node;
+};
+
+// Put candidates on the preferred node first, preserving configured order
+// within each tier. Entries are device names with an optional @NUMA suffix.
+// Returns zero on success, EINVAL for invalid options or ENODEV for no match.
+int OrderUrmaDeviceCandidates(urma_device_t* const* devices, int count,
+                             const std::string& device_name,
+                             const std::string& candidate_list,
+                             int preferred_numa_node,
+                             std::vector<UrmaDeviceCandidate>* ordered);
 
 // Initialize the URMA environment. Failure disables URMA globally so
 // individual sockets transparently fall back to TCP.

@@ -170,6 +170,8 @@ All flags use the `urma_` prefix (mirroring RDMA's `rdma_` prefix):
 | `--urma_recv_zerocopy` | true | Zero-copy receives above `--urma_zerocopy_min_size` |
 | `--urma_zerocopy_min_size` | 512 | Receives smaller than this are copied |
 | `--urma_device` | "" | URMA device name (empty = first) |
+| `--urma_device_candidates` | "" | Ordered allowlist of `device` or `device@NUMA` entries, separated by commas |
+| `--urma_preferred_numa_node` | -1 | Prefer allowlisted devices labeled with this NUMA node. `-1` keeps list order |
 | `--urma_max_sge` | 0 | Max SGEs per WR (0 = device max) |
 | `--urma_bonding_mode` | 0 | Bonding mode: 0=standalone, 1=active-backup, 2=balance |
 | `--urma_bonding_level` | 0 | Bonding level: 0=IODIE, 1=port |
@@ -183,6 +185,22 @@ For a device whose name starts with `bonding`, brpc configures the provider
 immediately after context creation and before creating segments or queues.
 The default standalone+IODIE combination matches the UMDK performance tool.
 Bonding support requires the provider extension header `urma_ubagg.h`.
+
+For example, use `--urma_device_candidates=bonding_dev_0@0,bonding_dev_1@1`
+with `--urma_preferred_numa_node=1` to try `bonding_dev_1` first. The NUMA
+labels come from the deployment configuration and may also be assigned to
+virtual bonding devices. brpc tries only allowlisted devices and keeps the
+configured order among devices with the same preference. Missing devices and
+failures during device query, EID lookup, context creation, or bonding setup
+advance to the next candidate. If no candidate opens, URMA initialization
+fails and the transport uses its existing TCP fallback.
+
+Choose either `--urma_device` for an exact device or
+`--urma_device_candidates` for an allowlist. A nonnegative preferred NUMA node
+requires the allowlist. Selection runs at process startup, and all URMA
+connections use the selected context and its registered buffer pool. NUMA
+labels guide device selection. CPU and memory placement follow the deployment's
+existing binding policy.
 
 ## Coexistence with UBRing
 
