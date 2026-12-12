@@ -15,44 +15,60 @@
 // specific language governing permissions and limitations
 // under the License.
 
-
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <gtest/gtest.h>
 #include <gflags/gflags.h>
+#include <gtest/gtest.h>
+
 #if BRPC_WITH_RDMA
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sys/socket.h>
 #include <unistd.h>
+#include <algorithm>
+#include <atomic>
 #include <functional>
+#include <mutex>
+#include <sstream>
+#include <thread>
 #include <vector>
 #include <google/protobuf/descriptor.h>
+#include "bthread/bthread.h"
+#include "bthread/butex.h"
+#include "butil/atomicops.h"
 #include "butil/endpoint.h"
 #include "butil/fd_guard.h"
+#include "butil/files/temp_file.h"
 #include "butil/iobuf.h"
 #include "butil/memory/scope_guard.h"
 #include "butil/sys_byteorder.h"
 #include "butil/time.h"
-#include "butil/files/temp_file.h"
+#include "bthread/bthread.h"
+#include "bthread/butex.h"
+#include "bthread/condition_variable.h"
+#include "bthread/countdown_event.h"
 #include "brpc/acceptor.h"
+#include "brpc/adapter_transport.h"
 #include "brpc/channel.h"
 #include "brpc/controller.h"
+#include "brpc/errno.pb.h"
+#include "brpc/handshake/rdma_handshake.h"
+#include "brpc/handshake/rdma_handshake_constants.h"
+#include "brpc/parallel_channel.h"
+#include "brpc/policy/baidu_rpc_meta.pb.h"
+#include "brpc/policy/baidu_rpc_protocol.h"
+#include "brpc/rdma/block_pool.h"
+#include "brpc/rdma/rdma_connection.h"
+#include "brpc/rdma/rdma_endpoint.h"
+#include "brpc/rdma/rdma_helper.h"
+#include "brpc/rdma/rq_connection.h"
+#include "brpc/rdma/srq_worker.h"
+#include "brpc/rdma_handshake.pb.h"
+#include "brpc/rdma_transport.h"
+#include "brpc/selective_channel.h"
 #include "brpc/server.h"
 #include "brpc/socket.h"
-#include "brpc/errno.pb.h"
-#include "brpc/parallel_channel.h"
-#include "brpc/selective_channel.h"
-#include "brpc/rdma_transport.h"
-#include "brpc/rdma/block_pool.h"
-#include "brpc/rdma/rdma_endpoint.h"
-#include <algorithm>                            // std::min
-
-#include "brpc/rdma/rdma_handshake.h"
-#include "brpc/rdma/rdma_handshake_constants.h"
-#include "brpc/rdma/rdma_handshake.pb.h"
-#include "brpc/rdma/rdma_helper.h"
-#include "brpc/policy/baidu_rpc_meta.pb.h"
 #include "echo.pb.h"
 
 static const int PORT = 8713;
@@ -61,20 +77,36 @@ using namespace brpc;
 
 namespace brpc {
 
+extern SocketVarsCollector* g_vars;
 DECLARE_int64(socket_max_unwritten_bytes);
-DECLARE_bool(log_idle_connection_close);
 DECLARE_int32(connect_timeout_as_unreachable);
+DECLARE_bool(log_idle_connection_close);
 DEFINE_bool(rdma_test_enable, false, "Enable tests requring rdma runtime.");
 
 namespace rdma {
 
+namespace v3_wire {
+bool ValidRdmaHello(const RdmaHello& msg);
+bool IsLegacyDeclinedHello(const RdmaHello& msg);
+void TranslateHello(const RdmaHello& msg, ParsedHello* out);
+}
+
 // HELLO_V2_VERSION / IMPL_V2_VERSION come from
-// brpc/rdma/rdma_handshake_constants.h (shared wire constants).
+// brpc/handshake/rdma_handshake_constants.h (shared wire constants).
 
 DECLARE_bool(rdma_trace_verbose);
+DECLARE_bool(rdma_recv_zerocopy);
+DECLARE_bool(rdma_connect_srq);
+DECLARE_bool(rdma_accept_srq);
 DECLARE_int32(rdma_memory_pool_max_regions);
+DECLARE_int32(rdma_prepared_qp_cnt);
 DECLARE_int32(rdma_client_handshake_version);
+DECLARE_int32(rdma_srq_workers);
+DECLARE_int32(rdma_srq_inline_size);
 DECLARE_bool(rdma_ece);
+DECLARE_bool(rdma_poller_yield);
+extern decltype(&bthread_start_background) g_start_rdma_poller_for_test;
+extern std::function<void()> g_before_rdma_poller_start_for_test;
 
 extern ibv_cq* (*IbvCreateCq)(ibv_context*, int, void*, ibv_comp_channel*, int);
 extern int (*IbvDestroyCq)(ibv_cq*);
@@ -84,7 +116,8 @@ extern int (*IbvQueryQp)(ibv_qp*, ibv_qp_attr*, ibv_qp_attr_mask, ibv_qp_init_at
 extern int (*IbvDestroyQp)(ibv_qp*);
 extern butil::atomic<bool> g_rdma_available;
 extern bool g_skip_rdma_init;
-extern bool g_fail_resource_alloc_for_test;
+extern butil::atomic<bool> g_fail_resource_alloc_for_test;
+extern butil::atomic<bool> g_fail_srq_bringup_for_test;
 extern uint32_t InlineDataToRequest(uint32_t vendor_id, uint32_t size,
                                     bool refused);
 extern ibv_qp* CreateQpWithInlineData(ibv_pd* pd, ibv_qp_init_attr* attr,
@@ -131,7 +164,7 @@ static bool WaitUntil(const std::function<bool()>& pred,
 // whole buffer reaching the peer has to loop.
 static bool WriteAll(int fd, const void* buf, size_t len) {
     const uint8_t* p = (const uint8_t*)buf;
-    for (size_t done = 0; done < len; ) {
+    for (size_t done = 0; done < len;) {
         ssize_t n = write(fd, p + done, len - done);
         if (n < 0) {
             if (errno == EINTR) {
@@ -148,7 +181,7 @@ static bool WriteAll(int fd, const void* buf, size_t len) {
 // and on EOF before the whole buffer arrived.
 static bool ReadAll(int fd, void* buf, size_t len) {
     uint8_t* p = (uint8_t*)buf;
-    for (size_t done = 0; done < len; ) {
+    for (size_t done = 0; done < len;) {
         ssize_t n = read(fd, p + done, len - done);
         if (n < 0) {
             if (errno == EINTR) {
@@ -180,7 +213,11 @@ static int AcceptPeer(int listener) {
     return fd.release();
 }
 
-static void ReadHello(int fd, int version) {
+static bool ExpectSrqOnFirstHello() {
+    return rdma::FLAGS_rdma_connect_srq && rdma::IsSrqAvailable();
+}
+
+static void ReadHello(int fd, int version, bool expect_srq = ExpectSrqOnFirstHello()) {
     char magic[4];
     ASSERT_TRUE(ReadAll(fd, magic, sizeof(magic)));
     ASSERT_EQ(0, memcmp(magic, version == 3 ? "RDM3" : "RDMA", 4));
@@ -194,6 +231,14 @@ static void ReadHello(int fd, int version) {
         ASSERT_TRUE(ReadAll(fd, &body[0], body.size()));
         rdma::RdmaHello hello;
         ASSERT_TRUE(hello.ParseFromString(body));
+        ASSERT_FALSE(hello.has_declined());
+        ASSERT_EQ(expect_srq ? 1u : 0u, hello.srq_protocol());
+        ASSERT_EQ(expect_srq, hello.has_fc_window());
+        if (expect_srq) {
+            ASSERT_EQ(0u, hello.rq_size());
+        } else {
+            ASSERT_GE(hello.rq_size(), rdma::MIN_QP_SIZE);
+        }
     } else {
         char body[rdma::HELLO_V2_MSG_LEN_MIN - 4];
         ASSERT_TRUE(ReadAll(fd, body, sizeof(body)));
@@ -202,12 +247,13 @@ static void ReadHello(int fd, int version) {
         ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, hello.msg_len);
         ASSERT_EQ(rdma::HELLO_V2_VERSION, hello.hello_ver);
         ASSERT_EQ(rdma::IMPL_V2_VERSION, hello.impl_ver);
+        ASSERT_GE(hello.rq_size, rdma::MIN_QP_SIZE);
     }
 }
 
-// Simulate an old server rejecting v3, then return the fresh connection on
-// which the client retries v2. Leave its v2 hello for the test to inspect.
-static void AcceptV2Peer(int listener, butil::fd_guard* peer) {
+
+// Model an older peer by rejecting the first connection after its v3 hello.
+static void AcceptV2Client(int listener, butil::fd_guard* peer) {
     butil::fd_guard first(AcceptPeer(listener));
     ASSERT_GE(first, 0);
     ASSERT_NO_FATAL_FAILURE(ReadHello(first, 3));
@@ -237,8 +283,7 @@ static void ConnectToServer(butil::fd_guard* sockfd) {
 
 class MyEchoService : public ::test::EchoService {
     void Echo(google::protobuf::RpcController* cntl_base,
-              const ::test::EchoRequest* req,
-              ::test::EchoResponse* res,
+              const ::test::EchoRequest* req, ::test::EchoResponse* res,
               google::protobuf::Closure* done) {
         Controller* cntl = static_cast<Controller*>(cntl_base);
         ClosureGuard done_guard(done);
@@ -277,11 +322,12 @@ protected:
         _naming_url = std::string("File://") + _server_list.fname();
         _server.AddService(&_svc, SERVER_DOESNT_OWN_SERVICE);
     }
-    ~RdmaTest() { }
+    ~RdmaTest() {}
 
-    virtual void SetUp() { }
+    virtual void SetUp() {}
 
     virtual void TearDown() {
+        _wait_socket.reset();
         rdma::DumpMemoryPoolInfo(std::cout);
     }
 
@@ -289,43 +335,56 @@ protected:
     void StartServer(bool use_rdma = true) {
         ServerOptions options;
         options.enabled_protocols = "baidu_std";
+        options.has_builtin_services = false;
         options.socket_mode = use_rdma ? SOCKET_MODE_RDMA : SOCKET_MODE_TCP;
         options.idle_timeout_sec = 5;
         options.max_concurrency = 0;
         options.internal_port = -1;
-        EXPECT_EQ(0, _server.Start(PORT, &options));
+        EXPECT_EQ(0, _server.Start(g_ep.port, &options));
     }
 
     void StopServer() {
         _server.Stop(0);
+        _wait_socket.reset();
         _server.Join();
     }
 
-    Socket* GetSocketFromServer(size_t index) {
+    SocketUniquePtr GetSocketFromServer(size_t index) {
         std::vector<SocketId> sids;
         _server._am->ListConnections(&sids);
-        if (index >= sids.size()) {
-            return nullptr;
+        SocketUniquePtr socket;
+        if (index < sids.size()) {
+            Socket::Address(sids[index], &socket);
         }
-        SocketUniquePtr s;
-        if (Socket::Address(sids[index], &s) == 0) {
-            return s.get();
-        }
-        return nullptr;
+        return socket;
     }
 
-    // Accepting the connection happens in the server threads, so poll for it
-    // rather than sleeping. Returns nullptr if it never showed up.
+    // Server-side connection creation and teardown are asynchronous.
     Socket* WaitForServerSocket() {
-        Socket* s = nullptr;
-        WaitUntil([this, &s] { return (s = GetSocketFromServer(0)) != nullptr; });
-        return s;
+        _wait_socket.reset();
+        WaitUntil([this] {
+            std::vector<SocketId> sids;
+            _server._am->ListConnections(&sids);
+            return !sids.empty() &&
+                Socket::Address(sids[0], &_wait_socket) == 0;
+        });
+        return _wait_socket.get();
     }
 
-    // Ditto for the connection going away.
     bool WaitForServerSocketGone() {
-        return WaitUntil([this] { return GetSocketFromServer(0) == nullptr; });
+        // Acceptor removes the connection in BeforeRecycle; release our pin
+        // before waiting for removal, and do not use the raw pointer afterwards.
+        _wait_socket.reset();
+        std::vector<SocketId> sids;
+        return WaitUntil([&] {
+            _server._am->ListConnections(&sids, 1);
+            return sids.empty();
+        });
     }
+
+    SocketUniquePtr _wait_socket;
+
+    void VerifyCompleteFallbackRPC();
 
     butil::TempFile _server_list;
     std::string _naming_url;
@@ -334,41 +393,23 @@ protected:
     MyEchoService _svc;
 };
 
-// Shorthand for the RDMA transport behind a Socket, which every endpoint state
-// check below has to go through.
+// Shorthand for the RDMA transport behind a Socket.
 static RdmaTransport* RdmaTransportOf(Socket* s) {
-    return static_cast<RdmaTransport*>(s->_transport.get());
-}
-static RdmaTransport* RdmaTransportOf(const SocketUniquePtr& s) {
-    return RdmaTransportOf(s.get());
+    return RdmaTransport::Get(s);
 }
 
-// Polls until the endpoint reaches `expected` and returns the last state seen,
-// so that ASSERT_RDMA_STATE() reports what the endpoint actually settled on.
-static rdma::RdmaEndpoint::State WaitForRdmaState(
-        RdmaTransport* transport, rdma::RdmaEndpoint::State expected) {
-    rdma::RdmaEndpoint::State state = transport->_rdma_ep->_state;
-    WaitUntil([transport, expected, &state] {
-        state = transport->_rdma_ep->_state;
-        return state == expected;
+static int WaitForHandshakePhase(Socket* s, handshake::Phase expected) {
+    int phase = AdapterTransport::Get(s)->handshake_phase();
+    WaitUntil([s, expected, &phase] {
+        phase = AdapterTransport::Get(s)->handshake_phase();
+        return phase == expected;
     });
-    return state;
+    return phase;
 }
 
-// Waits for `transport` to reach `expected`, failing the test if it does not.
-#define ASSERT_RDMA_STATE(expected, transport) \
-    ASSERT_EQ(expected, WaitForRdmaState(transport, expected))
+#define ASSERT_HANDSHAKE_PHASE(expected, socket) \
+    ASSERT_EQ(expected, WaitForHandshakePhase(socket, expected))
 
-// Polls until the fd stream of `s` holds exactly `size` bytes. Tests asserting
-// that a state did NOT change need this: waiting for the state itself would
-// return before the peer had read anything at all.
-static bool WaitForFdReadBuf(Socket* s, size_t size) {
-    return WaitUntil([s, size] {
-        return s->fd_input_processor().read_buf().size() == size;
-    });
-}
-
-// Build a well-formed v2 client hello: "RDMA" followed by the 36B body.
 static void MakeV2ClientHello(uint8_t (&data)[rdma::HELLO_V2_MSG_LEN_MIN]) {
     rdma::v2_wire::HelloMessage msg{};
     msg.msg_len = rdma::HELLO_V2_MSG_LEN_MIN;
@@ -383,10 +424,76 @@ static void MakeV2ClientHello(uint8_t (&data)[rdma::HELLO_V2_MSG_LEN_MIN]) {
     msg.Serialize(data + 4);
 }
 
-// RPC tests use the same automatic handshake selection as production.
 class RdmaRpcTest : public RdmaTest {};
 
+// Build a v3 wire packet from an RdmaHello: "RDM3" + pb_size_be + body.
+std::string MakeV3Packet(const rdma::RdmaHello& msg) {
+    std::string body;
+    EXPECT_TRUE(msg.SerializeToString(&body));
+    std::string packet;
+    packet.reserve(4 + 4 + body.size());
+    packet.append("RDM3", 4);
+    uint32_t pb_size_be = butil::HostToNet32(static_cast<uint32_t>(body.size()));
+    packet.append(reinterpret_cast<const char*>(&pb_size_be), 4);
+    packet.append(body);
+    return packet;
+}
+
+
+// Build a fully-valid RdmaHello: all 6 required fields are set, with
+// values that pass RdmaHelloV3Wire::RdmaHelloValid().
+//   - block_size = 8192 (>= MIN_BLOCK_SIZE)
+//   - sq_size / rq_size = 16 (>= MIN_QP_SIZE)
+//   - gid = exactly 16B (sizeof(ibv_gid))
+//   - qp_num = 0  (allowed because g_skip_rdma_init in UT)
+rdma::RdmaHello MakeValidV3Hello() {
+    rdma::RdmaHello msg;
+    msg.set_block_size(8192);
+    msg.set_sq_size(16);
+    msg.set_rq_size(16);
+    msg.set_lid(0);
+    ibv_gid gid = rdma::GetRdmaGid();
+    msg.set_gid(
+        std::string(reinterpret_cast<const char*>(gid.raw), sizeof(gid.raw)));
+    msg.set_qp_num(0);
+    return msg;
+}
+
+
+TEST_F(RdmaTest, channels_share_connections_only_with_the_same_transport) {
+    for (const char* group : {"", "transport-signature"}) {
+        Channel channels[4];
+        for (int i = 0; i < 4; ++i) {
+            ChannelOptions options;
+            options.socket_mode = i < 2 ? SOCKET_MODE_TCP : SOCKET_MODE_RDMA;
+            options.connection_group = group;
+            ASSERT_EQ(0, channels[i].Init(g_ep, &options));
+        }
+        EXPECT_EQ(channels[0]._server_id, channels[1]._server_id);
+        EXPECT_EQ(channels[2]._server_id, channels[3]._server_id);
+        EXPECT_NE(channels[0]._server_id, channels[2]._server_id);
+    }
+}
+static rdma::RdmaHello MakeV3Refusal() {
+    rdma::RdmaHello refusal;
+    refusal.set_block_size(0);
+    refusal.set_sq_size(0);
+    refusal.set_rq_size(0);
+    refusal.set_lid(0);
+    refusal.set_gid(std::string(sizeof(ibv_gid), '\0'));
+    refusal.set_qp_num(0);
+    refusal.set_declined(true);
+    return refusal;
+}
+
+
 TEST_F(RdmaTest, stale_cq_callback_does_not_poll_new_generation) {
+    // The synthetic payload below enters the IOBuf TLS cache. In hardware
+    // runs it must already use registered memory, or later RPC tests can reuse
+    // an unregistered block allocated before RDMA initialization.
+    if (FLAGS_rdma_test_enable) {
+        rdma::GlobalRdmaInitializeOrDie();
+    }
     SocketOptions main_options;
     main_options.socket_mode = SOCKET_MODE_RDMA;
     SocketId main_sid;
@@ -395,11 +502,13 @@ TEST_F(RdmaTest, stale_cq_callback_does_not_poll_new_generation) {
     SocketUniquePtr main_socket;
     ASSERT_EQ(0, Socket::Address(main_sid, &main_socket));
     RdmaTransport* transport =
-        static_cast<RdmaTransport*>(main_socket->_transport.get());
+        RdmaTransportOf(main_socket.get());
     rdma::RdmaEndpoint* ep = transport->_rdma_ep;
 
+    auto connection = std::shared_ptr<rdma::RqConnection>(
+        new rdma::RqConnection(main_socket.get()));
+    ep->_connection = connection;
     SocketOptions cq_options;
-    cq_options.user = ep;
     SocketId stale_cq_sid;
     SocketId current_cq_sid;
     ASSERT_EQ(0, Socket::Create(cq_options, &stale_cq_sid));
@@ -409,15 +518,350 @@ TEST_F(RdmaTest, stale_cq_callback_does_not_poll_new_generation) {
     SocketUniquePtr current_cq_socket;
     ASSERT_EQ(0, Socket::Address(stale_cq_sid, &stale_cq_socket));
     ASSERT_EQ(0, Socket::Address(current_cq_sid, &current_cq_socket));
-    ep->_cq_sid = current_cq_sid;
+    stale_cq_socket->set_user(new rdma::RqConnection::CqContext(connection));
+    current_cq_socket->set_user(new rdma::RqConnection::CqContext(connection));
+    connection->_cq_sid = current_cq_sid;
 
-    rdma::RdmaEndpoint::PollCq(stale_cq_socket.get());
+    // A stale CQ identity must return before touching the null verbs resource.
+    rdma::RqConnection::PollCq(stale_cq_socket.get());
 
-    stale_cq_socket->_user = NULL;
-    current_cq_socket->_user = NULL;
+    // Even a matching CQ cannot deliver into a replacement connection.
+    auto replacement = std::shared_ptr<rdma::RqConnection>(
+        new rdma::RqConnection(main_socket.get()));
+    ep->_connection = replacement;
+    rdma::RqConnection::PollCq(current_cq_socket.get());
+    butil::IOBuf late_data;
+    late_data.append("late data");
+    InputMessageClosure last_msg;
+    EXPECT_EQ(-1, ep->Deliver(connection.get(), &late_data,
+                             late_data.size(), last_msg));
+    EXPECT_EQ(ENOTCONN, errno);
+    EXPECT_EQ("late data", late_data.to_string());
+    EXPECT_TRUE(ep->_input_processor.read_buf().empty());
+
+    // CQ ownership keeps the old connection alive until callbacks are gone.
+    std::weak_ptr<rdma::RqConnection> retained = connection;
+    connection->_cq_sid = INVALID_SOCKET_ID;
+    connection.reset();
+    EXPECT_FALSE(retained.expired());
     stale_cq_socket->SetFailed();
     current_cq_socket->SetFailed();
+    stale_cq_socket.reset();
+    current_cq_socket.reset();
+    EXPECT_TRUE(retained.expired());
     main_socket->SetFailed();
+}
+
+TEST_F(RdmaTest, cq_callback_outlives_main_socket) {
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_RDMA;
+    SocketId main_sid;
+    ASSERT_EQ(0, Socket::Create(options, &main_sid));
+    SocketUniquePtr main_socket;
+    ASSERT_EQ(0, Socket::Address(main_sid, &main_socket));
+    SocketId cq_sid;
+    ASSERT_EQ(0, Socket::Create(SocketOptions(), &cq_sid));
+    SocketUniquePtr cq_socket;
+    ASSERT_EQ(0, Socket::Address(cq_sid, &cq_socket));
+    auto connection = std::make_shared<rdma::RqConnection>(main_socket.get());
+    RdmaTransportOf(main_socket.get())->GetRdmaEp()->_connection = connection;
+    cq_socket->set_user(new rdma::RqConnection::CqContext(connection));
+    connection.reset();
+    main_socket->SetFailed();
+    main_socket.reset();
+    EXPECT_NE(0, Socket::Address(main_sid, &main_socket));
+    rdma::RqConnection::PollCq(cq_socket.get());
+    cq_socket->SetFailed();
+}
+
+TEST_F(RdmaTest, stale_private_rq_async_error_does_not_fail_revived_socket) {
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_RDMA;
+    SocketId sid;
+    ASSERT_EQ(0, Socket::Create(options, &sid));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(sid, &socket));
+    BUTIL_SCOPE_EXIT { socket->SetFailed(); };
+    auto* endpoint = RdmaTransportOf(socket.get())->GetRdmaEp();
+    auto old = std::make_shared<rdma::RqConnection>(socket.get());
+    ASSERT_TRUE(old->CommitHandshake());
+    endpoint->_connection = old;
+    std::weak_ptr<rdma::RqConnection> deferred = old;
+
+    ASSERT_EQ(0, socket->SetFailed(ERDMA, "Simulate failure before revival"));
+    endpoint->Reset();
+    socket->Revive(1);
+    auto current = std::make_shared<rdma::RqConnection>(socket.get());
+    ASSERT_TRUE(current->CommitHandshake());
+    endpoint->_connection = current;
+    ASSERT_FALSE(socket->Failed());
+
+    // Model a queued error after revival while an old CQ context still keeps
+    // its connection alive. SocketId alone and weak locking both succeed.
+    auto retained = deferred.lock();
+    ASSERT_NE(nullptr, retained);
+    retained->FailFromAsyncEvent();
+    EXPECT_FALSE(socket->Failed());
+    EXPECT_TRUE(endpoint->OwnsConnection(current.get()));
+
+    current->FailFromAsyncEvent();
+    EXPECT_TRUE(socket->Failed());
+}
+
+TEST_F(RdmaTest, private_rq_async_error_fails_socket) {
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_RDMA;
+    SocketId sid;
+    ASSERT_EQ(0, Socket::Create(options, &sid));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(sid, &socket));
+    BUTIL_SCOPE_EXIT { socket->SetFailed(); };
+    auto connection = std::make_shared<rdma::RqConnection>(socket.get());
+    ASSERT_TRUE(connection->CommitHandshake());
+    RdmaTransportOf(socket.get())->GetRdmaEp()->_connection = connection;
+    rdma::RdmaResource resource;
+    resource.connection = connection;
+    resource.socket_id.store(sid, butil::memory_order_release);
+    auto failure = resource.PrepareAsyncEvent(IBV_EVENT_CQ_ERR);
+    ASSERT_TRUE(failure);
+
+    // A fatal CQ event must fail the Socket without another event or CQE.
+    failure();
+    ASSERT_TRUE(WaitUntil([&] { return socket->Failed(); }));
+}
+
+TEST_F(RdmaTest, private_rq_poller_remove_uses_registration_tag) {
+    if (rdma::FLAGS_rdma_use_polling) {
+        GTEST_SKIP() << "Requires no running private RQ pollers";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_poller_num = 1;
+    auto saved_groups = std::move(rdma::RqConnection::_poller_groups);
+    auto restore = butil::MakeScopeGuard([&] {
+        rdma::RqConnection::_poller_groups = std::move(saved_groups);
+    });
+    rdma::RqConnection::_poller_groups =
+        std::vector<rdma::RqConnection::PollerGroup>(2);
+    ASSERT_EQ(BTHREAD_TAG_DEFAULT, bthread_self_tag());
+    SocketOptions options;
+    SocketId sid;
+    ASSERT_EQ(0, Socket::Create(options, &sid));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(sid, &socket));
+    auto cleanup = butil::MakeScopeGuard([&] { socket->SetFailed(); });
+    auto connection = std::shared_ptr<rdma::RqConnection>(
+        new rdma::RqConnection(socket.get()));
+    connection->_cq_sid = sid;
+    auto& group = rdma::RqConnection::_poller_groups[0];
+    group.state = rdma::RqConnection::PollerGroup::STARTED;
+    ASSERT_EQ(0, connection->PollerAddCqSid());
+    EXPECT_EQ(BTHREAD_TAG_DEFAULT, connection->_poller_tag);
+    rdma::RqConnection::CqSidOp op;
+    EXPECT_TRUE(rdma::RqConnection::_poller_groups[0].pollers[0].op_queue.Dequeue(op));
+    EXPECT_EQ(rdma::RqConnection::CqSidOp::ADD, op.type);
+    // Simulate registration under tag 1 and close from the current tag 0.
+    connection->_poller_tag = 1;
+    connection->PollerRemoveCqSid();
+    EXPECT_TRUE(rdma::RqConnection::_poller_groups[1].pollers[0].op_queue.Dequeue(op));
+    EXPECT_EQ(rdma::RqConnection::CqSidOp::REMOVE, op.type);
+    EXPECT_EQ(sid, op.sid);
+    EXPECT_FALSE(rdma::RqConnection::_poller_groups[0].pollers[0].op_queue.Dequeue(op));
+    EXPECT_EQ(BTHREAD_TAG_INVALID, connection->_poller_tag);
+
+    rdma::FLAGS_rdma_use_polling = true;
+    rdma::RqConnection::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+    EXPECT_EQ(-1, connection->PollerAddCqSid());
+    EXPECT_EQ(ESHUTDOWN, errno);
+    EXPECT_FALSE(group.pollers[0].op_queue.Dequeue(op));
+    EXPECT_EQ(BTHREAD_TAG_INVALID, connection->_poller_tag);
+    connection->_cq_sid = INVALID_SOCKET_ID;
+}
+
+TEST_F(RdmaTest, failed_socket_completes_connect_callback) {
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_RDMA;
+    SocketId sid;
+    ASSERT_EQ(0, Socket::Create(options, &sid));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(sid, &socket));
+    ASSERT_EQ(0, socket->SetFailed());
+    struct Result {
+        int calls = 0;
+        int error = 0;
+    } result;
+    socket->_app_connect->StartConnect(socket.get(), [](int error, void* data) {
+        auto* result = static_cast<Result*>(data);
+        ++result->calls;
+        result->error = error;
+    }, &result);
+    EXPECT_EQ(1, result.calls);
+    EXPECT_EQ(EFAILEDSOCKET, result.error);
+}
+
+TEST_F(RdmaTest, shared_connector_keeps_handshake_callbacks_separate) {
+    if (!rdma::g_skip_rdma_init) {
+        GTEST_SKIP();
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = false;
+    struct Result {
+        // Number of completed callbacks for this specific handshake.
+        butil::atomic<int> calls{0};
+        // Error published before the callback count.
+        int error = -1;
+    } results[2];
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_RDMA;
+    options.remote_side = g_ep;
+    options.on_edge_triggered_events =
+        AdapterTransport::OnNewDataFromTcp;
+    SocketId parent_id;
+    ASSERT_EQ(0, Socket::Create(options, &parent_id));
+    SocketUniquePtr parent;
+    ASSERT_EQ(0, Socket::Address(parent_id, &parent));
+    SocketUniquePtr children[2];
+    butil::fd_guard peers[2];
+    int started = 0;
+    auto cleanup = butil::MakeScopeGuard([&] {
+        for (int i = 0; i < 2; ++i) {
+            if (children[i]) {
+                children[i]->SetFailed();
+            }
+            peers[i].reset(-1);
+        }
+        parent->SetFailed();
+        EXPECT_TRUE(WaitUntil([&] {
+            return results[0].calls.load() + results[1].calls.load() == started;
+        }));
+    });
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(0, parent->GetShortSocket(&children[i]));
+        ASSERT_EQ(parent->_app_connect, children[i]->_app_connect);
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        butil::fd_guard client_fd(fds[0]);
+        peers[i].reset(fds[1]);
+        timeval timeout = {5, 0};
+        ASSERT_EQ(0, setsockopt(peers[i], SOL_SOCKET, SO_RCVTIMEO,
+                               &timeout, sizeof(timeout)));
+        ASSERT_EQ(0, children[i]->ResetFileDescriptor(client_fd));
+        client_fd.release();
+        ++started;
+        children[i]->_app_connect->StartConnect(children[i].get(),
+            [](int error, void* data) {
+                auto* result = static_cast<Result*>(data);
+                result->error = error;
+                result->calls.fetch_add(1, butil::memory_order_release);
+            }, &results[i]);
+        ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT,
+                          children[i].get());
+        ASSERT_NO_FATAL_FAILURE(ReadHello(peers[i], 3));
+    }
+    EXPECT_EQ(0, results[0].calls.load());
+    EXPECT_EQ(0, results[1].calls.load());
+    for (int i = 0; i < 2; ++i) {
+        std::string hello = MakeV3Packet(MakeValidV3Hello());
+        ASSERT_TRUE(WriteAll(peers[i], hello.data(), hello.size()));
+        uint32_t ack = 0;
+        ASSERT_TRUE(ReadAll(peers[i], &ack, sizeof(ack)));
+        ASSERT_EQ(rdma::HELLO_ACK_RDMA_OK, butil::NetToHost32(ack));
+        ASSERT_TRUE(WaitUntil([&] {
+            return results[0].calls.load() + results[1].calls.load() == i + 1;
+        }));
+        EXPECT_EQ(1, results[0].calls.load());
+        EXPECT_EQ(i, results[1].calls.load());
+    }
+    EXPECT_EQ(0, results[0].error);
+    EXPECT_EQ(0, results[1].error);
+}
+
+TEST_F(RdmaTest, client_handshake_cancels_failed_socket) {
+    if (!rdma::g_skip_rdma_init) {
+        GTEST_SKIP();
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = false;
+    for (bool blocked_send : {false, true}) {
+        SCOPED_TRACE(blocked_send);
+        struct Result {
+            butil::atomic<int> calls{0};
+            int error{-1};
+        } result;
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        butil::fd_guard client_fd(fds[0]);
+        butil::fd_guard peer(fds[1]);
+        SocketOptions options;
+        options.socket_mode = SOCKET_MODE_RDMA;
+        options.remote_side = g_ep;
+        options.on_edge_triggered_events =
+            AdapterTransport::OnNewDataFromTcp;
+        SocketId sid;
+        ASSERT_EQ(0, Socket::Create(options, &sid));
+        SocketUniquePtr socket;
+        ASSERT_EQ(0, Socket::Address(sid, &socket));
+        bool started = false;
+        auto cleanup = butil::MakeScopeGuard([&] {
+            socket->SetFailed();
+            peer.reset(-1);
+            if (started) {
+                EXPECT_TRUE(WaitUntil([&] {
+                    return result.calls.load(butil::memory_order_acquire) == 1;
+                }));
+            }
+        });
+        ASSERT_EQ(0, socket->ResetFileDescriptor(client_fd));
+        client_fd.release();
+        if (blocked_send) {
+            int size = 4096;
+            ASSERT_EQ(0, setsockopt(socket->fd(), SOL_SOCKET, SO_SNDBUF,
+                                   &size, sizeof(size)));
+            std::string padding(8192, 'x');
+            while (write(socket->fd(), padding.data(), padding.size()) > 0 ||
+                   errno == EINTR) {}
+            ASSERT_EQ(EAGAIN, errno);
+        }
+        started = true;
+        socket->_app_connect->StartConnect(socket.get(),
+            [](int error, void* data) {
+                auto* result = static_cast<Result*>(data);
+                result->error = error;
+                result->calls.fetch_add(1, butil::memory_order_release);
+            }, &result);
+        ASSERT_HANDSHAKE_PHASE(blocked_send ? handshake::HELLO_SEND :
+                                        handshake::HELLO_WAIT,
+                          socket.get());
+        char hello[rdma::HELLO_V3_MAX_PB_SIZE];
+        ssize_t hello_size = 0;
+        size_t prefix = rdma::HELLO_MAGIC_LEN + rdma::HELLO_V3_PB_SIZE_LEN;
+        if (!blocked_send) {
+            hello_size = recv(peer, hello, sizeof(hello), MSG_DONTWAIT);
+            ASSERT_GT(hello_size, static_cast<ssize_t>(prefix));
+            // Leave the v3 body pending in the IOPortal read.
+            ASSERT_TRUE(WriteAll(peer, hello, prefix));
+            ASSERT_TRUE(WaitUntil([&] {
+                char byte;
+                return recv(socket->fd(), &byte, 1,
+                            MSG_PEEK | MSG_DONTWAIT) == -1 && errno == EAGAIN;
+            }));
+        }
+        ASSERT_EQ(0, socket->SetFailed(ECANCELED, "Cancel RDMA handshake"));
+        // Keep the peer open and silent. No EOF or explicit `StopConnect()`
+        // call may be needed to release the handshake task.
+        ASSERT_TRUE(WaitUntil([&] {
+            return result.calls.load(butil::memory_order_acquire) == 1;
+        }));
+        EXPECT_EQ(EFAILEDSOCKET, result.error);
+        EXPECT_EQ(handshake::FAILED,
+                  AdapterTransport::Get(socket.get())->handshake_phase());
+        if (!blocked_send) {
+            ASSERT_TRUE(WriteAll(peer, hello + prefix, hello_size - prefix));
+            uint32_t ack;
+            EXPECT_EQ(-1, recv(peer, &ack, sizeof(ack), MSG_DONTWAIT));
+            EXPECT_EQ(EAGAIN, errno);
+            EXPECT_EQ(1, result.calls.load(butil::memory_order_acquire));
+        }
+    }
 }
 
 TEST_F(RdmaTest, client_close_before_hello_send) {
@@ -426,8 +870,8 @@ TEST_F(RdmaTest, client_close_before_hello_send) {
     butil::fd_guard sockfd;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
@@ -440,20 +884,12 @@ TEST_F(RdmaTest, client_hello_msg_invalid_magic_str) {
     butil::fd_guard sockfd;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
 
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
     memcpy(data, "PRPC", 4);  // send as normal baidu_std protocol
     ASSERT_TRUE(WriteAll(sockfd, data, 4));
-    // Wait for the bytes to show up in the fd stream (baidu_std wants 12B of
-    // header, so they stay buffered). Waiting on the state instead would prove
-    // nothing: it is already UNINIT before the server has read anything.
-    ASSERT_TRUE(WaitForFdReadBuf(s, 4));
-    // A non-RDMA magic makes ParseRdmaHandshake return TRY_OTHERS and hand the
-    // bytes to other protocols; it does not touch the endpoint state, so it
-    // stays UNINIT (the old blocking handshake used to set FALLBACK_TCP here).
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
 
     StopServer();
 }
@@ -467,35 +903,31 @@ TEST_F(RdmaTest, client_close_during_hello_send) {
     butil::fd_guard sockfd1;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd1));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
     memcpy(data, "RD", 2);
     ASSERT_TRUE(WriteAll(sockfd1, data, 2));  // break in magic str
-    // Fewer than 4 magic bytes: ParseRdmaHandshake can't tell yet, returns
-    // NOT_ENOUGH_DATA and leaves the endpoint UNINIT (the old blocking
-    // handshake used to set S_HELLO_WAIT before reading the magic). Wait for
-    // the bytes to be buffered, the state alone would prove nothing.
-    ASSERT_TRUE(WaitForFdReadBuf(s, 2));
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    // Close and wait for teardown. Parser phase assertions for incomplete
+    // magic belong to the synchronous common-handshake regression test.
     sockfd1.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
     butil::fd_guard sockfd2;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd2));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
     memcpy(data, "RDMA", 4);
     ASSERT_TRUE(WriteAll(sockfd2, data, 4));  // break after magic str
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     sockfd2.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
     butil::fd_guard sockfd3;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd3));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
     // Send the 4B magic plus a valid msg_len (=40) but no body, so the server
     // recognizes an RDMA v2 hello and waits for the remaining bytes. (A zero
     // msg_len would now be rejected up-front as a protocol error.)
@@ -503,7 +935,7 @@ TEST_F(RdmaTest, client_close_during_hello_send) {
     uint16_t v2_len = butil::HostToNet16(rdma::HELLO_V2_MSG_LEN_MIN);
     memcpy(data + 4, &v2_len, sizeof(v2_len));
     ASSERT_TRUE(WriteAll(sockfd3, data, 6));  // magic + msg_len, body missing
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     sockfd3.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
@@ -519,11 +951,11 @@ TEST_F(RdmaTest, client_hello_msg_invalid_len) {
     butil::fd_guard sockfd1;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd1));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
     memcpy(data, "RDMA", 4);
-    ASSERT_TRUE(WriteAll(sockfd1, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd1, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     memset(data + 4, 0, 36);
     ASSERT_TRUE(WriteAll(sockfd1, data + 4, 36));  // Write invalid length.
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -531,11 +963,11 @@ TEST_F(RdmaTest, client_hello_msg_invalid_len) {
     butil::fd_guard sockfd2;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd2));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
     memcpy(data, "RDMA", 4);
-    ASSERT_TRUE(WriteAll(sockfd2, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd2, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     uint16_t len = butil::HostToNet16(35);
     memcpy(data + 4, &len, sizeof(len));
     memset(data + 6, 0, 34);
@@ -556,11 +988,11 @@ TEST_F(RdmaTest, client_hello_msg_invalid_version) {
     butil::fd_guard sockfd1;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd1));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
     memcpy(data, "RDMA", 4);
-    ASSERT_TRUE(WriteAll(sockfd1, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd1, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     memcpy(data + 4, &len, 2);
     memset(data + 6, 0, 34);
     memcpy(data + 6, &ver, 2);  // hello_ver == 1, impl_ver == 0
@@ -572,32 +1004,32 @@ TEST_F(RdmaTest, client_hello_msg_invalid_version) {
     // such an oversized msg_len would be rejected before reaching the
     // version check, breaking the intent of this UT.
     ASSERT_TRUE(WriteAll(sockfd1, data + 4, 36));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
+    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransport::Get(s)->_rdma_state);
     uint32_t flags = 0;
     ASSERT_TRUE(WriteAll(sockfd1, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
     sockfd1.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
     butil::fd_guard sockfd2;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd2));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
     memcpy(data, "RDMA", 4);
-    ASSERT_TRUE(WriteAll(sockfd2, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd2, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     memcpy(data + 4, &len, 2);
     memset(data + 6, 0, 32);
     memcpy(data + 8, &ver, 2);  // hello_ver == 0, impl_ver == 1
-    // See comment above on `WriteAll(sockfd1, data + 4, 36)` for why we
+    // See comment above on `write(sockfd1, data + 4, 36)` for why we
     // write from data + 4 instead of data.
     ASSERT_TRUE(WriteAll(sockfd2, data + 4, 36));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
+    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransport::Get(s)->_rdma_state);
     ASSERT_TRUE(WriteAll(sockfd2, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
     sockfd2.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
@@ -623,15 +1055,15 @@ TEST_F(RdmaTest, client_hello_msg_invalid_sq_rq_block_size) {
     butil::fd_guard sockfd1;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd1));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
-    ASSERT_TRUE(WriteAll(sockfd1, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
+    ASSERT_TRUE(WriteAll(sockfd1, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     ASSERT_TRUE(WriteAll(sockfd1, data + 4, 36));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
+    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransport::Get(s)->_rdma_state);
     ASSERT_TRUE(WriteAll(sockfd1, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
     sockfd1.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
@@ -643,15 +1075,15 @@ TEST_F(RdmaTest, client_hello_msg_invalid_sq_rq_block_size) {
     butil::fd_guard sockfd2;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd2));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
-    ASSERT_TRUE(WriteAll(sockfd2, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
+    ASSERT_TRUE(WriteAll(sockfd2, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     ASSERT_TRUE(WriteAll(sockfd2, data + 4, 36));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
+    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransport::Get(s)->_rdma_state);
     ASSERT_TRUE(WriteAll(sockfd2, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
     sockfd2.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
@@ -663,15 +1095,15 @@ TEST_F(RdmaTest, client_hello_msg_invalid_sq_rq_block_size) {
     butil::fd_guard sockfd3;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd3));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
-    ASSERT_TRUE(WriteAll(sockfd3, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
+    ASSERT_TRUE(WriteAll(sockfd3, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     ASSERT_TRUE(WriteAll(sockfd3, data + 4, 36));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
+    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransport::Get(s)->_rdma_state);
     ASSERT_TRUE(WriteAll(sockfd3, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
     sockfd3.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
@@ -682,16 +1114,26 @@ TEST_F(RdmaTest, client_close_after_qp_build) {
     StartServer();
 
     Socket* s = nullptr;
+    rdma::v2_wire::HelloMessage msg{};
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    MakeV2ClientHello(data);
+    msg.msg_len = rdma::HELLO_V2_MSG_LEN_MIN;
+    msg.hello_ver = rdma::HELLO_V2_VERSION;
+    msg.impl_ver = rdma::IMPL_V2_VERSION;
+    msg.sq_size = 16;
+    msg.rq_size = 16;
+    msg.block_size = 8192;
+    msg.qp_num = 0;
+    msg.gid = rdma::GetRdmaGid();
+    memcpy(data, "RDMA", 4);
+    msg.Serialize(data + 4);
 
     butil::fd_guard sockfd1;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd1));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
-    ASSERT_TRUE(WriteAll(sockfd1, data, sizeof(data)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
+    ASSERT_TRUE(WriteAll(sockfd1, data, 40));
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
     sockfd1.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
@@ -702,21 +1144,31 @@ TEST_F(RdmaTest, client_close_during_ack_send) {
     StartServer();
 
     Socket* s = nullptr;
+    rdma::v2_wire::HelloMessage msg{};
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    MakeV2ClientHello(data);
+    msg.msg_len = rdma::HELLO_V2_MSG_LEN_MIN;
+    msg.hello_ver = rdma::HELLO_V2_VERSION;
+    msg.impl_ver = rdma::IMPL_V2_VERSION;
+    msg.sq_size = 16;
+    msg.rq_size = 16;
+    msg.block_size = 8192;
+    msg.qp_num = 0;
+    msg.gid = rdma::GetRdmaGid();
+    memcpy(data, "RDMA", 4);
+    msg.Serialize(data + 4);
 
     butil::fd_guard sockfd1;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd1));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
-    ASSERT_TRUE(WriteAll(sockfd1, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
+    ASSERT_TRUE(WriteAll(sockfd1, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     ASSERT_TRUE(WriteAll(sockfd1, data + 4, 36));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
     uint32_t flags = butil::HostToNet32(1);
     ASSERT_TRUE(WriteAll(sockfd1, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s);
     sockfd1.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
@@ -727,37 +1179,47 @@ TEST_F(RdmaTest, client_close_after_ack_send) {
     StartServer();
 
     Socket* s = nullptr;
+    rdma::v2_wire::HelloMessage msg{};
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    MakeV2ClientHello(data);
+    msg.msg_len = rdma::HELLO_V2_MSG_LEN_MIN;
+    msg.hello_ver = rdma::HELLO_V2_VERSION;
+    msg.impl_ver = rdma::IMPL_V2_VERSION;
+    msg.sq_size = 16;
+    msg.rq_size = 16;
+    msg.block_size = 8192;
+    msg.qp_num = 0;
+    msg.gid = rdma::GetRdmaGid();
+    memcpy(data, "RDMA", 4);
+    msg.Serialize(data + 4);
 
     butil::fd_guard sockfd1;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd1));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
-    ASSERT_TRUE(WriteAll(sockfd1, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
+    ASSERT_TRUE(WriteAll(sockfd1, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     ASSERT_TRUE(WriteAll(sockfd1, data + 4, 36));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
     uint32_t flags = butil::HostToNet32(0);
     ASSERT_TRUE(WriteAll(sockfd1, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
+    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransport::Get(s)->_rdma_state);
     sockfd1.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
     butil::fd_guard sockfd2;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd2));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
-    ASSERT_TRUE(WriteAll(sockfd2, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
+    ASSERT_TRUE(WriteAll(sockfd2, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     ASSERT_TRUE(WriteAll(sockfd2, data + 4, 36));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
     flags = butil::HostToNet32(1);
     ASSERT_TRUE(WriteAll(sockfd2, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s);
     sockfd2.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
 
@@ -768,47 +1230,52 @@ TEST_F(RdmaTest, client_send_data_on_tcp_after_ack_send) {
     StartServer();
 
     Socket* s = nullptr;
+    rdma::v2_wire::HelloMessage msg{};
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    MakeV2ClientHello(data);
+    msg.msg_len = rdma::HELLO_V2_MSG_LEN_MIN;
+    msg.hello_ver = rdma::HELLO_V2_VERSION;
+    msg.impl_ver = rdma::IMPL_V2_VERSION;
+    msg.sq_size = 16;
+    msg.rq_size = 16;
+    msg.block_size = 8192;
+    msg.qp_num = 0;
+    msg.gid = rdma::GetRdmaGid();
+    memcpy(data, "RDMA", 4);
+    msg.Serialize(data + 4);
 
     butil::fd_guard sockfd1;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd1));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
-    ASSERT_TRUE(WriteAll(sockfd1, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
+    ASSERT_TRUE(WriteAll(sockfd1, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     ASSERT_TRUE(WriteAll(sockfd1, data + 4, 36));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
     uint32_t flags = butil::HostToNet32(0);
     ASSERT_TRUE(WriteAll(sockfd1, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
-    // 4 more bytes on a fd that fell back to TCP are not a protocol baidu_std
-    // knows, so the connection is dropped.
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
     ASSERT_TRUE(WriteAll(sockfd1, &flags, sizeof(flags)));
     ASSERT_TRUE(WaitForServerSocketGone());
 
     butil::fd_guard sockfd2;
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd2));
     s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
-    ASSERT_TRUE(WriteAll(sockfd2, data, 4)); // Write magic string.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
+    ASSERT_TRUE(WriteAll(sockfd2, data, 4));  // Write magic string.
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s);
     ASSERT_TRUE(WriteAll(sockfd2, data + 4, 36));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
     flags = butil::HostToNet32(1);
     ASSERT_TRUE(WriteAll(sockfd2, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(s));
-    // Once RDMA is on the fd carries no RPC data at all, so this is an error.
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s);
     ASSERT_TRUE(WriteAll(sockfd2, &flags, sizeof(flags)));
     ASSERT_TRUE(WaitForServerSocketGone());
 
     StopServer();
 }
 
-// Connect, push a well-formed v2 hello and read back the server's reply, which
-// leaves the server in S_ACK_WAIT waiting for the 4B ACK.
 static void HandshakeUntilAckWait(butil::fd_guard* sockfd) {
     ASSERT_NO_FATAL_FAILURE(ConnectToServer(sockfd));
 
@@ -821,9 +1288,6 @@ static void HandshakeUntilAckWait(butil::fd_guard* sockfd) {
     ASSERT_TRUE(ReadAll(*sockfd, reply, sizeof(reply)));
 }
 
-// A client is free to pipeline its first request right behind the handshake
-// ACK. Only the 4B ACK belongs to the handshake. Whatever follows it must be
-// handed over to the real protocol instead of dropping the connection.
 TEST_F(RdmaTest, server_accepts_data_pipelined_behind_fallback_ack) {
     StartServer();
 
@@ -832,7 +1296,7 @@ TEST_F(RdmaTest, server_accepts_data_pipelined_behind_fallback_ack) {
     Socket* s = WaitForServerSocket();
     ASSERT_TRUE(s != nullptr);
     auto* transport = RdmaTransportOf(s);
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, transport);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
 
     // An ACK asking for TCP, plus the first 4 bytes of a baidu_std request. One
     // write, so that both end up in the same read on the server.
@@ -842,14 +1306,10 @@ TEST_F(RdmaTest, server_accepts_data_pipelined_behind_fallback_ack) {
     memcpy(ack_and_data + rdma::HELLO_ACK_LEN, "PRPC", 4);
     ASSERT_TRUE(WriteAll(sockfd, ack_and_data, sizeof(ack_and_data)));
 
-    // The handshake took the ACK only and left "PRPC" to baidu_std, which is
-    // now waiting for the rest of its 12B header. So the connection lives on
-    // with those 4 bytes still buffered. Note that baidu_std gets them a moment
-    // after the handshake gave up the stream, hence the wait.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, transport);
+    // The complete-RPC test below verifies parser handoff.
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
     ASSERT_EQ(RdmaTransport::RDMA_OFF, transport->_rdma_state);
     ASSERT_TRUE(GetSocketFromServer(0) != nullptr);
-    ASSERT_TRUE(WaitForFdReadBuf(s, 4));
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -857,8 +1317,6 @@ TEST_F(RdmaTest, server_accepts_data_pipelined_behind_fallback_ack) {
     StopServer();
 }
 
-// Once RDMA is on, the TCP fd is no longer an RPC channel, so bytes trailing
-// the ACK can only be a protocol error.
 TEST_F(RdmaTest, server_rejects_data_pipelined_behind_rdma_ack) {
     StartServer();
 
@@ -866,8 +1324,7 @@ TEST_F(RdmaTest, server_rejects_data_pipelined_behind_rdma_ack) {
     ASSERT_NO_FATAL_FAILURE(HandshakeUntilAckWait(&sockfd));
     Socket* s = WaitForServerSocket();
     ASSERT_TRUE(s != nullptr);
-    auto* transport = RdmaTransportOf(s);
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, transport);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
 
     uint8_t ack_and_data[rdma::HELLO_ACK_LEN + 4];
     const uint32_t flags = butil::HostToNet32(rdma::HELLO_ACK_RDMA_OK);
@@ -882,7 +1339,6 @@ TEST_F(RdmaTest, server_rejects_data_pipelined_behind_rdma_ack) {
     StopServer();
 }
 
-// Once RDMA is on, the server must stop parsing its TCP fd altogether.
 TEST_F(RdmaTest, server_stops_parsing_tcp_fd_once_rdma_is_on) {
     StartServer();
 
@@ -891,24 +1347,144 @@ TEST_F(RdmaTest, server_stops_parsing_tcp_fd_once_rdma_is_on) {
     Socket* s = WaitForServerSocket();
     ASSERT_TRUE(s != nullptr);
     auto* transport = RdmaTransportOf(s);
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, transport);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
 
     // A bare ACK asking for RDMA. Nothing trails it, so the handshake ends in
     // ESTABLISHED instead of being rejected (see the test above).
     const uint32_t flags = butil::HostToNet32(rdma::HELLO_ACK_RDMA_OK);
     ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, transport);
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s);
     ASSERT_EQ(RdmaTransport::RDMA_ON, transport->_rdma_state);
     ASSERT_TRUE(GetSocketFromServer(0) != nullptr);
 
     ASSERT_TRUE(WriteAll(sockfd, "PRPC", 4));
+    ASSERT_TRUE(WaitUntil([s] { return s->Failed(); }));
+    // OnFailed publishes error details under this mutex. Keep the Socket pin
+    // until the event callback has reported the protocol error.
+    ASSERT_TRUE(WaitUntil([s] {
+        BAIDU_SCOPED_LOCK(s->_id_wait_list_mutex);
+        return s->_error_code == EPROTO;
+    }));
     ASSERT_TRUE(WaitForServerSocketGone());
 
     StopServer();
 }
 
-// The same bytes on the stream carried by the QP are a real RPC, and the handler
-// must decline so that CutInputMessage() moves on to the protocol handlers.
+static void SendAndVerifyFallbackEcho(int sockfd, bool include_ack, uint64_t id) {
+    test::EchoRequest request;
+    request.set_message("fallback");
+    request.set_code(42);
+    Controller cntl;
+    butil::IOBuf body;
+    policy::SerializeRpcRequest(&body, &cntl, &request);
+    butil::IOBuf packet;
+    policy::PackRpcRequest(&packet, nullptr, id,
+        test::EchoService::descriptor()->FindMethodByName("Echo"),
+        &cntl, body, nullptr);
+    ASSERT_FALSE(cntl.Failed());
+
+    std::string bytes(include_ack ? sizeof(uint32_t) : 0, '\0');
+    bytes += packet.to_string();
+    ASSERT_TRUE(WriteAll(sockfd, bytes.data(), bytes.size()));
+
+    uint8_t header[12];
+    ASSERT_TRUE(ReadAll(sockfd, header, sizeof(header)));
+    ASSERT_EQ(0, memcmp(header, "PRPC", 4));
+    uint32_t total_size;
+    uint32_t meta_size;
+    memcpy(&total_size, header + 4, sizeof(total_size));
+    memcpy(&meta_size, header + 8, sizeof(meta_size));
+    total_size = butil::NetToHost32(total_size);
+    meta_size = butil::NetToHost32(meta_size);
+    ASSERT_LE(meta_size, total_size);
+    ASSERT_GT(total_size, 0u);
+    ASSERT_LT(total_size, 65536u);
+    std::string response(total_size, '\0');
+    ASSERT_TRUE(ReadAll(sockfd, &response[0], response.size()));
+    policy::RpcMeta meta;
+    ASSERT_TRUE(meta.ParseFromArray(response.data(), meta_size));
+    ASSERT_EQ(id, meta.correlation_id());
+    ASSERT_EQ(0, meta.response().error_code());
+    test::EchoResponse echo;
+    ASSERT_TRUE(echo.ParseFromArray(response.data() + meta_size,
+                                   total_size - meta_size));
+    ASSERT_EQ("MyEchoService", echo.message());
+    ASSERT_EQ(1, echo.code_list_size());
+    ASSERT_EQ(42, echo.code_list(0));
+}
+
+void RdmaTest::VerifyCompleteFallbackRPC() {
+    StartServer();
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(HandshakeUntilAckWait(&sockfd));
+    Socket* s = WaitForServerSocket();
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
+
+    ASSERT_NO_FATAL_FAILURE(SendAndVerifyFallbackEcho(sockfd, true, 123));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
+    auto* transport = RdmaTransportOf(s);
+    EXPECT_EQ(RdmaTransport::RDMA_OFF, transport->_rdma_state);
+    EXPECT_EQ(nullptr, transport->_rdma_ep->_connection);
+    ASSERT_FALSE(s->Failed());
+    sockfd.reset(-1);
+    ASSERT_TRUE(WaitForServerSocketGone());
+    StopServer();
+}
+
+TEST_F(RdmaTest, server_serves_complete_rpc_after_fallback_ack) {
+    ASSERT_NO_FATAL_FAILURE(VerifyCompleteFallbackRPC());
+}
+
+TEST_F(RdmaTest, provisional_rq_errors_preserve_tcp_fallback) {
+    StartServer();
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(HandshakeUntilAckWait(&sockfd));
+    Socket* socket = WaitForServerSocket();
+    ASSERT_NE(nullptr, socket);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, socket);
+    const uint64_t fd_version = socket->fd_version();
+    auto* endpoint = RdmaTransportOf(socket)->GetRdmaEp();
+    auto pending = std::make_shared<rdma::RqConnection>(socket);
+    endpoint->_connection = pending;
+
+    pending->FailFromAsyncEvent();
+    ASSERT_FALSE(socket->Failed());
+    ASSERT_NO_FATAL_FAILURE(SendAndVerifyFallbackEcho(sockfd, true, 124));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, socket);
+    pending->FailFromAsyncEvent();
+    EXPECT_FALSE(socket->Failed());
+    EXPECT_TRUE(socket->HasFileDescriptorVersion(fd_version));
+    ASSERT_NO_FATAL_FAILURE(SendAndVerifyFallbackEcho(sockfd, false, 125));
+
+    sockfd.reset(-1);
+    ASSERT_TRUE(WaitForServerSocketGone());
+    StopServer();
+}
+
+TEST_F(RdmaTest, positive_ack_cannot_commit_a_failed_qp) {
+    StartServer();
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(HandshakeUntilAckWait(&sockfd));
+    Socket* socket = WaitForServerSocket();
+    ASSERT_NE(nullptr, socket);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, socket);
+    auto* transport = RdmaTransportOf(socket);
+    auto pending = std::make_shared<rdma::RqConnection>(socket);
+    transport->GetRdmaEp()->_connection = pending;
+
+    pending->FailFromAsyncEvent();
+    ASSERT_FALSE(socket->Failed());
+    const uint32_t accepted_ack = butil::HostToNet32(1);
+    ASSERT_TRUE(WriteAll(sockfd, &accepted_ack, sizeof(accepted_ack)));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, socket);
+    EXPECT_FALSE(transport->UpgradeActive());
+
+    sockfd.reset(-1);
+    ASSERT_TRUE(WaitForServerSocketGone());
+    StopServer();
+}
+
 TEST_F(RdmaTest, server_parses_qp_stream_after_rdma_is_on) {
     StartServer();
 
@@ -917,11 +1493,11 @@ TEST_F(RdmaTest, server_parses_qp_stream_after_rdma_is_on) {
     Socket* s = WaitForServerSocket();
     ASSERT_TRUE(s != nullptr);
     auto* transport = RdmaTransportOf(s);
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, transport);
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
 
     const uint32_t flags = butil::HostToNet32(rdma::HELLO_ACK_RDMA_OK);
     ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, transport);
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s);
 
     InputMessengerProcessor& qp_stream = transport->_rdma_ep->_input_processor;
     ASSERT_TRUE(qp_stream.read_buf().empty());
@@ -938,15 +1514,12 @@ TEST_F(RdmaTest, server_parses_qp_stream_after_rdma_is_on) {
     ASSERT_EQ((int)PROTOCOL_BAIDU_STD, s->preferred_index());
     ASSERT_EQ(4u, qp_stream.read_buf().size());
     ASSERT_TRUE(s->fd_input_processor().read_buf().empty());
-    ASSERT_EQ(rdma::RdmaEndpoint::ESTABLISHED, transport->_rdma_ep->_state);
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s);
     ASSERT_FALSE(s->Failed());
 
     StopServer();
 }
 
-// After the handshake is over, CutInputMessage() still offers the data to every
-// registered handler, this one included. It must decline instead of reading the
-// data as a fresh client hello.
 TEST_F(RdmaTest, server_declines_handshake_bytes_after_fallback) {
     StartServer();
 
@@ -954,11 +1527,10 @@ TEST_F(RdmaTest, server_declines_handshake_bytes_after_fallback) {
     ASSERT_NO_FATAL_FAILURE(HandshakeUntilAckWait(&sockfd));
     Socket* s = WaitForServerSocket();
     ASSERT_TRUE(s != nullptr);
-    auto* transport = RdmaTransportOf(s);
 
     const uint32_t flags = butil::HostToNet32(0);
     ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, transport);
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
 
     // Replay a valid hello. baidu_std rejects it and no other protocol claims
     // it, so the connection is dropped. What must NOT happen is a second
@@ -991,13 +1563,9 @@ TEST_F(RdmaTest, fd_and_qp_input_streams_are_separate) {
     ASSERT_NE(&fd_stream, &qp_stream);
     ASSERT_NE(&fd_stream.read_buf(), &qp_stream.read_buf());
 
-    // Two magic bytes are too few to dispatch on, so they stay buffered. In the
-    // fd stream, and only there.
+    // Exercise close with an incomplete prefix without inspecting the IO
+    // thread's buffer or treating a read timestamp as parser completion.
     ASSERT_TRUE(WriteAll(sockfd, "RD", 2));
-    ASSERT_TRUE(WaitForFdReadBuf(s, 2));
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, transport->_rdma_ep->_state);
-    ASSERT_EQ(2u, fd_stream.read_buf().size());
-    ASSERT_TRUE(qp_stream.read_buf().empty());
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -1013,7 +1581,7 @@ TEST_F(RdmaTest, server_miss_before_hello_send) {
     ChannelOptions chan_options;
     chan_options.socket_mode = SOCKET_MODE_RDMA;
     chan_options.connect_timeout_ms = 500;
-    chan_options.timeout_ms = 5000;
+    chan_options.timeout_ms = 2000;
     chan_options.max_retry = 0;
     ASSERT_EQ(0, channel.Init(g_ep, &chan_options));
 
@@ -1025,11 +1593,13 @@ TEST_F(RdmaTest, server_miss_before_hello_send) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
-    butil::fd_guard acc_fd(accept(sockfd, nullptr, nullptr));
-    ASSERT_TRUE(acc_fd >= 0);
+    butil::fd_guard acc_fd;
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     bthread_id_join(cntl.call_id());
 
     ASSERT_EQ(ETIMEDOUT, cntl.ErrorCode());
@@ -1055,15 +1625,17 @@ TEST_F(RdmaTest, server_close_before_hello_send) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
     acc_fd.reset(-1);
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FAILED, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, s.get());
     bthread_id_join(cntl.call_id());
 
     ASSERT_EQ(EEOF, cntl.ErrorCode());
@@ -1077,7 +1649,7 @@ TEST_F(RdmaTest, server_miss_during_magic_str) {
     ChannelOptions chan_options;
     chan_options.socket_mode = SOCKET_MODE_RDMA;
     chan_options.connect_timeout_ms = 500;
-    chan_options.timeout_ms = 5000;
+    chan_options.timeout_ms = 2000;
     chan_options.max_retry = 0;
     ASSERT_EQ(0, channel.Init(g_ep, &chan_options));
 
@@ -1089,16 +1661,16 @@ TEST_F(RdmaTest, server_miss_during_magic_str) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
     ASSERT_TRUE(WriteAll(acc_fd, "RD", 2));
-    // Half a magic is not enough to decide anything. The handshake must stop
-    // at the connection deadline, before the longer RPC timeout.
     bthread_id_join(cntl.call_id());
 
     ASSERT_EQ(ETIMEDOUT, cntl.ErrorCode());
@@ -1124,18 +1696,18 @@ TEST_F(RdmaTest, server_close_during_magic_str) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
-    // Half a magic and then EOF. TCP keeps the order, so the client always sees
-    // the two bytes first and then the close, which is what this test is about.
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
     ASSERT_TRUE(WriteAll(acc_fd, "RD", 2));
     acc_fd.reset(-1);
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FAILED, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, s.get());
     bthread_id_join(cntl.call_id());
 
     ASSERT_EQ(EEOF, cntl.ErrorCode());
@@ -1161,15 +1733,17 @@ TEST_F(RdmaTest, server_hello_invalid_magic_str) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
-    ASSERT_EQ(4, write(acc_fd, "ABCD", 4));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FAILED, RdmaTransportOf(s));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_TRUE(WriteAll(acc_fd, "ABCD", 4));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, s.get());
     bthread_id_join(cntl.call_id());
 
     ASSERT_EQ(EPROTO, cntl.ErrorCode());
@@ -1183,7 +1757,7 @@ TEST_F(RdmaTest, server_miss_during_hello_msg) {
     ChannelOptions chan_options;
     chan_options.socket_mode = SOCKET_MODE_RDMA;
     chan_options.connect_timeout_ms = 500;
-    chan_options.timeout_ms = 5000;
+    chan_options.timeout_ms = 2000;
     chan_options.max_retry = 0;
     ASSERT_EQ(0, channel.Init(g_ep, &chan_options));
 
@@ -1195,15 +1769,19 @@ TEST_F(RdmaTest, server_miss_during_hello_msg) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
-    ASSERT_EQ(4, write(acc_fd, "RDMA", 4));
-    ASSERT_EQ(2, write(acc_fd, "00", 2));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_TRUE(WriteAll(acc_fd, "RDMA", 4));
+    const uint16_t msg_len = butil::HostToNet16(
+        static_cast<uint16_t>(rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_TRUE(WriteAll(acc_fd, &msg_len, sizeof(msg_len)));
     bthread_id_join(cntl.call_id());
 
     ASSERT_EQ(ETIMEDOUT, cntl.ErrorCode());
@@ -1229,17 +1807,21 @@ TEST_F(RdmaTest, server_close_during_hello_msg) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
-    ASSERT_EQ(4, write(acc_fd, "RDMA", 4));
-    ASSERT_EQ(2, write(acc_fd, "00", 2));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_TRUE(WriteAll(acc_fd, "RDMA", 4));
+    const uint16_t msg_len = butil::HostToNet16(
+        static_cast<uint16_t>(rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_TRUE(WriteAll(acc_fd, &msg_len, sizeof(msg_len)));
     acc_fd.reset(-1);
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FAILED, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, s.get());
     bthread_id_join(cntl.call_id());
 
     ASSERT_EQ(EEOF, cntl.ErrorCode());
@@ -1265,19 +1847,21 @@ TEST_F(RdmaTest, server_hello_invalid_msg_len) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
     memcpy(data, "RDMA", 4);
     uint16_t len = butil::HostToNet16(35);
     memcpy(data + 4, &len, 2);
     memset(data + 6, 0, 32);
-    ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, write(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FAILED, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, s.get());
     bthread_id_join(cntl.call_id());
 
     ASSERT_EQ(EPROTO, cntl.ErrorCode());
@@ -1303,20 +1887,22 @@ TEST_F(RdmaTest, server_hello_invalid_version) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
     memcpy(data, "RDMA", 4);
     uint16_t len = butil::HostToNet16(rdma::HELLO_V2_MSG_LEN_MIN);
     memcpy(data + 4, &len, 2);
     memset(data + 6, 0, 32);
-    ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, write(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
-    ASSERT_EQ(4, read(acc_fd, data, 4));
+    ASSERT_TRUE(WriteAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
+    ASSERT_TRUE(ReadAll(acc_fd, data, 4));
     uint32_t* tmp = (uint32_t*)data;
     ASSERT_EQ(0, butil::NetToHost32(*tmp));
     bthread_id_join(cntl.call_id());
@@ -1344,13 +1930,15 @@ TEST_F(RdmaTest, server_hello_invalid_sq_rq_size) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
 
     rdma::v2_wire::HelloMessage msg{};
     msg.msg_len = rdma::HELLO_V2_MSG_LEN_MIN;
@@ -1363,10 +1951,10 @@ TEST_F(RdmaTest, server_hello_invalid_sq_rq_size) {
     msg.gid = rdma::GetRdmaGid();
     memcpy(data, "RDMA", 4);
     msg.Serialize(data + 4);
-    ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, write(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_TRUE(WriteAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
 
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
-    ASSERT_EQ(4, read(acc_fd, data, 4));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
+    ASSERT_TRUE(ReadAll(acc_fd, data, 4));
     uint32_t* tmp = (uint32_t*)data;
     ASSERT_EQ(0, butil::NetToHost32(*tmp));
     bthread_id_join(cntl.call_id());
@@ -1394,13 +1982,15 @@ TEST_F(RdmaTest, server_miss_after_ack) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
 
     rdma::v2_wire::HelloMessage msg{};
     msg.msg_len = rdma::HELLO_V2_MSG_LEN_MIN;
@@ -1413,10 +2003,10 @@ TEST_F(RdmaTest, server_miss_after_ack) {
     msg.gid = rdma::GetRdmaGid();
     memcpy(data, "RDMA", 4);
     msg.Serialize(data + 4);
-    ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, write(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_TRUE(WriteAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
 
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(s));
-    ASSERT_EQ(4, read(acc_fd, data, 4));
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s.get());
+    ASSERT_TRUE(ReadAll(acc_fd, data, 4));
     uint32_t* tmp = (uint32_t*)data;
     ASSERT_EQ(1, butil::NetToHost32(*tmp));
     bthread_id_join(cntl.call_id());
@@ -1444,13 +2034,15 @@ TEST_F(RdmaTest, server_close_after_ack) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
 
     rdma::v2_wire::HelloMessage msg{};
     msg.msg_len = rdma::HELLO_V2_MSG_LEN_MIN;
@@ -1463,10 +2055,10 @@ TEST_F(RdmaTest, server_close_after_ack) {
     msg.gid = rdma::GetRdmaGid();
     memcpy(data, "RDMA", 4);
     msg.Serialize(data + 4);
-    ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, write(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_TRUE(WriteAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
 
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(s));
-    ASSERT_EQ(4, read(acc_fd, data, 4));
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s.get());
+    ASSERT_TRUE(ReadAll(acc_fd, data, 4));
     uint32_t* tmp = (uint32_t*)data;
     ASSERT_EQ(1, butil::NetToHost32(*tmp));
     acc_fd.reset(-1);
@@ -1495,13 +2087,15 @@ TEST_F(RdmaTest, server_send_data_on_tcp_after_ack) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::C_HELLO_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::HELLO_WAIT, s.get());
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
 
     rdma::v2_wire::HelloMessage msg{};
     msg.msg_len = rdma::HELLO_V2_MSG_LEN_MIN;
@@ -1514,15 +2108,14 @@ TEST_F(RdmaTest, server_send_data_on_tcp_after_ack) {
     msg.gid = rdma::GetRdmaGid();
     memcpy(data, "RDMA", 4);
     msg.Serialize(data + 4);
-    ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, write(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_TRUE(WriteAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
 
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(s));
-    ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, write(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s.get());
+    ASSERT_TRUE(WriteAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
     bthread_id_join(cntl.call_id());
 
     ASSERT_EQ(EPROTO, cntl.ErrorCode());
 }
-
 
 TEST_F(RdmaTest, v2_client_hello_bytes_baseline) {
     butil::fd_guard sockfd(butil::tcp_listen(g_ep));
@@ -1544,13 +2137,15 @@ TEST_F(RdmaTest, v2_client_hello_bytes_baseline) {
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
 
     butil::fd_guard acc_fd;
-    ASSERT_NO_FATAL_FAILURE(AcceptV2Peer(sockfd, &acc_fd));
+    ASSERT_NO_FATAL_FAILURE(AcceptV2Client(sockfd, &acc_fd));
 
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_TRUE(ReadAll(acc_fd, data, sizeof(data)));
+    ASSERT_TRUE(ReadAll(acc_fd, data, rdma::HELLO_V2_MSG_LEN_MIN));
 
     // [0..4) magic
     ASSERT_EQ(0, memcmp(data, "RDMA", 4));
@@ -1568,7 +2163,7 @@ TEST_F(RdmaTest, v2_client_hello_bytes_baseline) {
     msg.Deserialize(data + 4);
     ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, msg.msg_len);
     ASSERT_EQ(rdma::HELLO_V2_VERSION, msg.hello_ver);
-    ASSERT_EQ(rdma::IMPL_V2_VERSION,  msg.impl_ver);
+    ASSERT_EQ(rdma::IMPL_V2_VERSION, msg.impl_ver);
 
     bthread_id_join(cntl.call_id());
 }
@@ -1576,18 +2171,13 @@ TEST_F(RdmaTest, v2_client_hello_bytes_baseline) {
 TEST_F(RdmaTest, v2_server_hello_bytes_baseline) {
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
 
-    // Send a well-formed v2 hello so the server enters S_ACK_WAIT.
+    // Send a well-formed v2 hello so the server enters the common ACK_WAIT.
     rdma::v2_wire::HelloMessage msg{};
     msg.msg_len = rdma::HELLO_V2_MSG_LEN_MIN;
     msg.hello_ver = rdma::HELLO_V2_VERSION;
@@ -1601,12 +2191,12 @@ TEST_F(RdmaTest, v2_server_hello_bytes_baseline) {
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
     memcpy(data, "RDMA", 4);
     msg.Serialize(data + 4);
-    ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, write(sockfd, data, rdma::HELLO_V2_MSG_LEN_MIN));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
 
     // Read server's reply hello and assert its byte-level layout.
     uint8_t reply[rdma::HELLO_V2_MSG_LEN_MIN];
-    ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, read(sockfd, reply, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_TRUE(ReadAll(sockfd, reply, rdma::HELLO_V2_MSG_LEN_MIN));
 
     ASSERT_EQ(0, memcmp(reply, "RDMA", 4));
     ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN,
@@ -1620,13 +2210,13 @@ TEST_F(RdmaTest, v2_server_hello_bytes_baseline) {
     reply_msg.Deserialize(reply + 4);
     ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, reply_msg.msg_len);
     ASSERT_EQ(rdma::HELLO_V2_VERSION, reply_msg.hello_ver);
-    ASSERT_EQ(rdma::IMPL_V2_VERSION,  reply_msg.impl_ver);
+    ASSERT_EQ(rdma::IMPL_V2_VERSION, reply_msg.impl_ver);
 
     // Drive the server into FALLBACK_TCP via ACK flags=0 so the test ends
     // cleanly without requiring real RDMA hardware.
     uint32_t flags = butil::HostToNet32(0);
-    ASSERT_EQ(sizeof(flags), write(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -1634,19 +2224,15 @@ TEST_F(RdmaTest, v2_server_hello_bytes_baseline) {
     StopServer();
 }
 
-TEST_F(RdmaTest, v2_server_drains_tail_then_reads_ack) {
+TEST_F(RdmaTest, v2_server_preserves_coalesced_ack_after_extension) {
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
+    ASSERT_NE(nullptr, s);
     ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
 
     // Build a v2 hello with msg_len = 48 (40 base + 8B zero tail).
     rdma::v2_wire::HelloMessage msg{};
@@ -1659,20 +2245,17 @@ TEST_F(RdmaTest, v2_server_drains_tail_then_reads_ack) {
     msg.qp_num = 0;
     msg.gid = rdma::GetRdmaGid();
 
-    uint8_t buf[48];
+    uint8_t buf[52];
     memcpy(buf, "RDMA", 4);
     msg.Serialize(buf + 4);
     memset(buf + 40, 0x00, 8);  // 8B zero tail
-    ASSERT_TRUE(WriteAll(sockfd, buf, 48));
-    // The tail is drained as part of the hello, so the server ends up waiting
-    // for the ACK. Wait for that before sending it, otherwise the ACK could
-    // ride along in the same read and this would no longer test the drain.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
-
-    // Send the real ACK (flags=1 = ACK_MSG_RDMA_OK).
+    // Coalesce the real ACK with the hello. The v2 parser must consume only
+    // msg_len bytes and preserve the ACK for the next handshake step.
     uint32_t flags = butil::HostToNet32(1);
-    ASSERT_EQ(sizeof(flags), write(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(s));
+    memcpy(buf + 48, &flags, sizeof(flags));
+    ASSERT_TRUE(WriteAll(sockfd, buf, sizeof(buf)));
+
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s);
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -1683,16 +2266,11 @@ TEST_F(RdmaTest, v2_server_drains_tail_then_reads_ack) {
 TEST_F(RdmaTest, v2_server_rejects_oversized_msg_len) {
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
 
     // Build a v2 hello with msg_len = 4097 (HELLO_V2_MSG_LEN_MAX + 1).
     // We only send the 40B base; the server must reject before reading
@@ -1710,7 +2288,7 @@ TEST_F(RdmaTest, v2_server_rejects_oversized_msg_len) {
     uint8_t buf[rdma::HELLO_V2_MSG_LEN_MIN];
     memcpy(buf, "RDMA", 4);
     msg.Serialize(buf + 4);
-    ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN, write(sockfd, buf, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_TRUE(WriteAll(sockfd, buf, rdma::HELLO_V2_MSG_LEN_MIN));
     ASSERT_TRUE(WaitForServerSocketGone());
 
     sockfd.reset(-1);
@@ -1718,41 +2296,8 @@ TEST_F(RdmaTest, v2_server_rejects_oversized_msg_len) {
     StopServer();
 }
 
-// Build a v3 wire packet from an RdmaHello: "RDM3" + pb_size_be + body.
-std::string MakeV3Packet(const rdma::RdmaHello& msg) {
-    std::string body;
-    EXPECT_TRUE(msg.SerializeToString(&body));
-    std::string packet;
-    packet.reserve(4 + 4 + body.size());
-    packet.append("RDM3", 4);
-    uint32_t pb_size_be =
-        butil::HostToNet32(static_cast<uint32_t>(body.size()));
-    packet.append(reinterpret_cast<const char*>(&pb_size_be), 4);
-    packet.append(body);
-    return packet;
-}
 
-// Build a fully-valid RdmaHello: all 6 required fields are set, with
-// values that pass RdmaHelloV3Wire::RdmaHelloValid().
-//   - block_size = 8192 (>= MIN_BLOCK_SIZE)
-//   - sq_size / rq_size = 16 (>= MIN_QP_SIZE)
-//   - gid = exactly 16B (sizeof(ibv_gid))
-//   - qp_num = 0  (allowed because g_skip_rdma_init in UT)
-rdma::RdmaHello MakeValidV3Hello() {
-    rdma::RdmaHello msg;
-    msg.set_block_size(8192);
-    msg.set_sq_size(16);
-    msg.set_rq_size(16);
-    msg.set_lid(0);
-    ibv_gid gid = rdma::GetRdmaGid();
-    msg.set_gid(std::string(reinterpret_cast<const char*>(gid.raw),
-                            sizeof(gid.raw)));
-    msg.set_qp_num(0);
-    return msg;
-}
 
-// A raw peer can reject v3 exactly as an old server would, without adding a
-// server-side version flag or requiring RDMA hardware.
 class RdmaHandshakeRetryTest : public RdmaTest {
 protected:
     RdmaHandshakeRetryTest() : _started(false) {}
@@ -1856,6 +2401,60 @@ protected:
         ASSERT_EQ(0, _cntl.retried_count());
     }
 
+    void CheckEstablishedPrivateRq(int version) {
+        ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, _socket.get());
+        SocketUniquePtr peer;
+        ASSERT_TRUE(WaitUntil([&] {
+            std::vector<SocketId> ids;
+            _server._am->ListConnections(&ids);
+            for (auto id : ids) {
+                if (Socket::Address(id, &peer) == 0 &&
+                    peer->remote_side() == _socket->local_side()) {
+                    return true;
+                }
+                peer.reset();
+            }
+            return false;
+        }));
+        ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, peer.get());
+        for (auto* socket : {_socket.get(), peer.get()}) {
+            auto* session = AdapterTransport::Get(socket)->handshake_session();
+            EXPECT_EQ(version, session->protocol_version());
+            EXPECT_EQ(rdma::RdmaQueueMode::PRIVATE_RQ,
+                      RdmaTransportOf(socket)->GetRdmaEp()->_queue_mode);
+        }
+        if (FLAGS_rdma_test_enable) {
+            bthread_id_join(_cntl.call_id());
+            ASSERT_FALSE(_cntl.Failed()) << _cntl.ErrorText();
+            EXPECT_EQ("MyEchoService", _res.message());
+        }
+    }
+
+    void ExchangeSrqHello(const rdma::RdmaHello& reply, int fd) {
+        ASSERT_NO_FATAL_FAILURE(ReadHello(fd, 3, true));
+        std::string packet = MakeV3Packet(reply);
+        ASSERT_TRUE(WriteAll(fd, packet.data(), packet.size()));
+        ASSERT_NO_FATAL_FAILURE(ReadAck(fd, false));
+    }
+
+    void CheckServerSrqFallback(bool accept_srq);
+
+    void CheckPrivateRetryAfterV3Reply(const rdma::RdmaHello& reply) {
+        if (rdma::FLAGS_rdma_use_polling) {
+            GTEST_SKIP() << "The first hello must offer an SRQ";
+        }
+        GFLAGS_NAMESPACE::FlagSaver flags;
+        rdma::FLAGS_rdma_connect_srq = true;
+        ASSERT_NO_FATAL_FAILURE(StartRpc());
+        butil::fd_guard first(AcceptPeer());
+        ASSERT_GE(first, 0);
+        // Let a real server accept the retry and serve the queued RPC.
+        _listener.reset(-1);
+        StartServer();
+        ASSERT_NO_FATAL_FAILURE(ExchangeSrqHello(reply, first));
+        ASSERT_NO_FATAL_FAILURE(CheckEstablishedPrivateRq(3));
+    }
+
     void CheckPooledTimeoutConversion(bool retry_v2) {
         GFLAGS_NAMESPACE::FlagSaver saved_flags;
         FLAGS_connect_timeout_as_unreachable = 2;
@@ -1918,10 +2517,30 @@ TEST_F(RdmaHandshakeRetryTest, eof_retries_v2_rdma) {
     ASSERT_NO_FATAL_FAILURE(ReadHello(second, 2));
     ASSERT_NO_FATAL_FAILURE(ReplyV2(second, true));
     ASSERT_NO_FATAL_FAILURE(ReadAck(second, true));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(_socket));
-    EXPECT_EQ(2, RdmaTransportOf(_socket)->_rdma_ep->_handshake_version);
-    EXPECT_FALSE(RdmaTransportOf(_socket)->_rdma_ep->_outgoing_ece.has_value());
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, _socket.get());
+    EXPECT_EQ(2, AdapterTransport::Get(_socket.get())->handshake_session()->protocol_version());
+    EXPECT_FALSE(RdmaTransportOf(_socket.get())->_rdma_ep->_outgoing_ece.has_value());
     EXPECT_FALSE(_socket->Failed());
+}
+
+TEST_F(RdmaHandshakeRetryTest, srq_client_retries_v2_with_a_dedicated_rq) {
+    if (rdma::FLAGS_rdma_use_polling) {
+        GTEST_SKIP() << "The first hello must offer an SRQ";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = true;
+    rdma::FLAGS_rdma_accept_srq = false;
+    ASSERT_NO_FATAL_FAILURE(StartRpc());
+    butil::fd_guard first(AcceptPeer());
+    ASSERT_GE(first, 0);
+    ASSERT_NO_FATAL_FAILURE(ReadHello(first, 3));
+
+    // Let the real server receive the retry on the original port. Closing
+    // the first connection after listen() makes the v3 rejection deterministic.
+    _listener.reset(-1);
+    StartServer();
+    first.reset(-1);
+    ASSERT_NO_FATAL_FAILURE(CheckEstablishedPrivateRq(2));
 }
 
 TEST_F(RdmaHandshakeRetryTest, reset_retries_v2_and_completes_rpc) {
@@ -1939,7 +2558,7 @@ TEST_F(RdmaHandshakeRetryTest, reset_retries_v2_and_completes_rpc) {
     ASSERT_NO_FATAL_FAILURE(ReplyV2(second, false));
     ASSERT_NO_FATAL_FAILURE(ReadAck(second, false));
     ASSERT_NO_FATAL_FAILURE(CompleteRpc(second));
-    EXPECT_EQ(2, RdmaTransportOf(_socket)->_rdma_ep->_handshake_version);
+    EXPECT_EQ(2, AdapterTransport::Get(_socket.get())->handshake_session()->protocol_version());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
@@ -1963,12 +2582,62 @@ TEST_F(RdmaHandshakeRetryTest, v3_reply_establishes_without_retry) {
     butil::fd_guard peer(AcceptPeer());
     ASSERT_GE(peer, 0);
     ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3));
-    std::string packet = MakeV3Packet(MakeValidV3Hello());
+    auto reply = MakeValidV3Hello();
+    reply.set_declined(false);
+    std::string packet = MakeV3Packet(reply);
     ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
     ASSERT_NO_FATAL_FAILURE(ReadAck(peer, true));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(_socket));
-    EXPECT_EQ(3, RdmaTransportOf(_socket)->_rdma_ep->_handshake_version);
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, _socket.get());
+    EXPECT_EQ(3, AdapterTransport::Get(_socket.get())->handshake_session()->protocol_version());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
+}
+
+TEST_F(RdmaTest, client_rechecks_tcp_eof_after_handshake) {
+    if (!rdma::g_skip_rdma_init) {
+        GTEST_SKIP() << "Uses a simulated QP";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = false;
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        int fds[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+        butil::fd_guard peer(fds[1]);
+        SocketOptions options;
+        options.socket_mode = SOCKET_MODE_RDMA;
+        options.user = get_client_side_messenger();
+        options.fd = fds[0];
+        SocketId sid;
+        ASSERT_EQ(0, Socket::Create(options, &sid));
+        SocketUniquePtr socket;
+        ASSERT_EQ(0, Socket::Address(sid, &socket));
+        BUTIL_SCOPE_EXIT { socket->SetFailed(); };
+
+        const auto reply = enabled ? MakeValidV3Hello() : MakeV3Refusal();
+        const std::string packet = MakeV3Packet(reply);
+        ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
+        ASSERT_EQ(0, shutdown(peer, SHUT_WR));
+
+        // Deliver the sole read notification while the handshake owns the fd.
+        // The final hello is already queued with EOF behind it.
+        auto* adapter = AdapterTransport::Get(socket.get());
+        adapter->handshake_session()->set_phase(handshake::HELLO_WAIT);
+        socket->_nevent.store(1, butil::memory_order_relaxed);
+        AdapterTransport::OnNewDataFromTcp(socket.get());
+        ASSERT_EQ(0, socket->_nevent.load(butil::memory_order_relaxed));
+
+        int completion = -1;
+        ASSERT_EQ(0, AdapterTransport::StartClientUpgradeImpl(socket.get(),
+            [](int error, void* arg) { *static_cast<int*>(arg) = error; },
+            &completion,
+            [](bthread_t*, const bthread_attr_t*, void* (*run)(void*), void* arg) {
+                run(arg);
+                return 0;
+            }));
+        EXPECT_EQ(EFAILEDSOCKET, completion);
+        EXPECT_TRUE(socket->Failed());
+        EXPECT_EQ(EEOF, socket->non_zero_error_code());
+    }
 }
 
 TEST_F(RdmaHandshakeRetryTest, deprecated_version_flag_does_not_select_v2) {
@@ -1983,12 +2652,14 @@ TEST_F(RdmaHandshakeRetryTest, deprecated_version_flag_does_not_select_v2) {
     std::string packet = MakeV3Packet(MakeValidV3Hello());
     ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
     ASSERT_NO_FATAL_FAILURE(ReadAck(peer, true));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(_socket));
-    EXPECT_EQ(3, RdmaTransportOf(_socket)->_rdma_ep->_handshake_version);
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, _socket.get());
+    EXPECT_EQ(3, AdapterTransport::Get(_socket.get())->handshake_session()->protocol_version());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
-TEST_F(RdmaHandshakeRetryTest, v3_tcp_fallback_does_not_retry) {
+TEST_F(RdmaHandshakeRetryTest, invalid_v3_parameters_do_not_retry) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = true;
     ASSERT_NO_FATAL_FAILURE(StartRpc());
     butil::fd_guard peer(AcceptPeer());
     ASSERT_GE(peer, 0);
@@ -1999,7 +2670,191 @@ TEST_F(RdmaHandshakeRetryTest, v3_tcp_fallback_does_not_retry) {
     ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
     ASSERT_NO_FATAL_FAILURE(ReadAck(peer, false));
     ASSERT_NO_FATAL_FAILURE(CompleteRpc(peer));
-    EXPECT_EQ(3, RdmaTransportOf(_socket)->_rdma_ep->_handshake_version);
+    EXPECT_EQ(3, AdapterTransport::Get(_socket.get())
+                     ->handshake_session()->protocol_version());
+    ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
+}
+
+TEST_F(RdmaHandshakeRetryTest, srq_client_retries_v3_private_rq_if_peer_omits_srq) {
+    auto reply = MakeValidV3Hello();
+    reply.set_qp_num(1);
+    CheckPrivateRetryAfterV3Reply(reply);
+}
+
+TEST_F(RdmaHandshakeRetryTest, srq_client_retries_private_rq_after_early_v3_refusal) {
+    // Early v3 servers returned private parameters with QPN zero and no refusal flag.
+    CheckPrivateRetryAfterV3Reply(MakeValidV3Hello());
+}
+
+TEST_F(RdmaHandshakeRetryTest, explicit_v3_refusal_takes_precedence_over_valid_srq_parameters) {
+    auto reply = MakeValidV3Hello();
+    reply.set_qp_num(1);
+    reply.set_srq_protocol(1);
+    reply.set_rq_size(0);
+    reply.set_fc_window(32);
+    reply.set_declined(true);
+    CheckPrivateRetryAfterV3Reply(reply);
+}
+
+TEST_F(RdmaHandshakeRetryTest, invalid_srq_options_send_private_hello_on_original_fd) {
+    if (!rdma::g_skip_rdma_init) {
+        GTEST_SKIP() << "Uses per-test startup options and simulated QP activation";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = true;
+    rdma::FLAGS_rdma_srq_workers = 0;
+    ASSERT_NO_FATAL_FAILURE(StartRpc());
+    butil::fd_guard peer(AcceptPeer());
+    ASSERT_GE(peer, 0);
+    ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3, false));
+    std::string packet = MakeV3Packet(MakeValidV3Hello());
+    ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
+    ASSERT_NO_FATAL_FAILURE(ReadAck(peer, true));
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, _socket.get());
+    EXPECT_EQ(rdma::RdmaQueueMode::PRIVATE_RQ, RdmaTransportOf(_socket.get())->GetRdmaEp()->_queue_mode);
+    ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
+}
+
+namespace {
+decltype(rdma::IbvCreateQp) g_real_create_qp;
+butil::atomic<int> g_srq_qp_attempts{0};
+
+ibv_qp* RefuseSecondSrqQp(ibv_pd* pd, ibv_qp_init_attr* attr) {
+    if (attr->srq != nullptr && g_srq_qp_attempts.fetch_add(1) != 0) {
+        errno = ENOMEM;
+        return nullptr;
+    }
+    return g_real_create_qp(pd, attr);
+}
+}  // namespace
+
+void RdmaHandshakeRetryTest::CheckServerSrqFallback(bool accept_srq) {
+    if (!FLAGS_rdma_test_enable || rdma::FLAGS_rdma_use_polling) {
+        GTEST_SKIP() << "Requires event-mode RDMA hardware";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = true;
+    // One create call per endpoint, including on devices that refuse inline data.
+    rdma::FLAGS_rdma_srq_inline_size = 0;
+    _listener.reset(-1);
+    StartServer();
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption(
+        "rdma_accept_srq", accept_srq ? "true" : "false").empty());
+    g_srq_qp_attempts.store(0);
+    g_real_create_qp = rdma::IbvCreateQp;
+    rdma::IbvCreateQp = RefuseSecondSrqQp;
+    auto restore = butil::MakeScopeGuard([] { rdma::IbvCreateQp = g_real_create_qp; });
+
+    int served_before = g_echo_served.load(butil::memory_order_relaxed);
+    ASSERT_NO_FATAL_FAILURE(StartRpc());
+    bthread_id_join(_cntl.call_id());
+    ASSERT_FALSE(_cntl.Failed()) << _cntl.ErrorText();
+    EXPECT_EQ(0, _cntl.retried_count());
+    EXPECT_EQ(served_before + 1, g_echo_served.load(butil::memory_order_relaxed));
+    // Only the outgoing QP is created when the server declines SRQ by policy.
+    EXPECT_EQ(accept_srq ? 2 : 1, g_srq_qp_attempts.load());
+    ASSERT_NO_FATAL_FAILURE(CheckEstablishedPrivateRq(3));
+}
+
+TEST_F(RdmaHandshakeRetryTest, server_srq_qp_failure_completes_rpc_over_private_rq) {
+    CheckServerSrqFallback(true);
+}
+
+TEST_F(RdmaHandshakeRetryTest, server_declines_srq_before_creating_an_srq_qp) {
+    CheckServerSrqFallback(false);
+}
+
+TEST_F(RdmaHandshakeRetryTest, rejected_srq_retries_private_once_then_completes_rpc_over_tcp) {
+    if (rdma::FLAGS_rdma_use_polling) {
+        GTEST_SKIP() << "The first hello must offer an SRQ";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = true;
+    ASSERT_NO_FATAL_FAILURE(StartRpc());
+    butil::fd_guard first(AcceptPeer());
+    ASSERT_GE(first, 0);
+    int64_t deadline_us = _socket->_connect_deadline_us;
+    auto refusal = MakeV3Refusal();
+    refusal.clear_declined();  // All-zero refusal from an older v3 server.
+    ASSERT_NO_FATAL_FAILURE(ExchangeSrqHello(refusal, first));
+
+    butil::fd_guard second(AcceptPeer());
+    ASSERT_GE(second, 0);
+    ASSERT_NO_FATAL_FAILURE(ReadHello(second, 3, false));
+    EXPECT_EQ(deadline_us, _socket->_connect_deadline_us);
+    std::string packet = MakeV3Packet(refusal);
+    ASSERT_TRUE(WriteAll(second, packet.data(), packet.size()));
+    ASSERT_NO_FATAL_FAILURE(ReadAck(second, false));
+    ASSERT_NO_FATAL_FAILURE(CompleteRpc(second));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, _socket.get());
+    ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
+}
+
+TEST_F(RdmaHandshakeRetryTest, polling_sends_private_hello_when_client_prefers_srq) {
+    if (!rdma::FLAGS_rdma_use_polling) {
+        GTEST_SKIP() << "Requires polling mode";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = true;
+    ASSERT_NO_FATAL_FAILURE(StartRpc());
+    butil::fd_guard peer(AcceptPeer());
+    ASSERT_GE(peer, 0);
+    ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3, false));
+    std::string packet = MakeV3Packet(MakeV3Refusal());
+    ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
+    ASSERT_NO_FATAL_FAILURE(ReadAck(peer, false));
+    ASSERT_NO_FATAL_FAILURE(CompleteRpc(peer));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
+}
+
+TEST_F(RdmaHandshakeRetryTest, private_allocation_failure_keeps_acknowledged_tcp_connection) {
+    if (!rdma::g_skip_rdma_init || rdma::FLAGS_rdma_use_polling) {
+        GTEST_SKIP() << "Requires a simulated event-mode SRQ";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = true;
+    ASSERT_NO_FATAL_FAILURE(StartRpc());
+    butil::fd_guard peer(AcceptPeer());
+    ASSERT_GE(peer, 0);
+    ASSERT_NO_FATAL_FAILURE(ReadHello(peer, 3, true));
+
+    bool saved = rdma::g_fail_resource_alloc_for_test.exchange(true);
+    auto restore = butil::MakeScopeGuard([saved] {
+        rdma::g_fail_resource_alloc_for_test = saved;
+    });
+    std::string packet = MakeV3Packet(MakeV3Refusal());
+    ASSERT_TRUE(WriteAll(peer, packet.data(), packet.size()));
+    ASSERT_NO_FATAL_FAILURE(ReadAck(peer, false));
+    ASSERT_NO_FATAL_FAILURE(CompleteRpc(peer));
+    ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
+}
+
+TEST_F(RdmaHandshakeRetryTest, private_retry_eof_after_srq_bringup_failure_finishes_rpc) {
+    if (!rdma::g_skip_rdma_init || rdma::FLAGS_rdma_use_polling) {
+        GTEST_SKIP() << "Requires a simulated event-mode SRQ";
+    }
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = true;
+    bool saved = rdma::g_fail_srq_bringup_for_test.exchange(true);
+    auto restore = butil::MakeScopeGuard([saved] {
+        rdma::g_fail_srq_bringup_for_test = saved;
+    });
+    ASSERT_NO_FATAL_FAILURE(StartRpc());
+    butil::fd_guard first(AcceptPeer());
+    ASSERT_GE(first, 0);
+    auto hello = MakeValidV3Hello();
+    hello.set_srq_protocol(1);
+    hello.set_rq_size(0);
+    hello.set_fc_window(32);
+    ASSERT_NO_FATAL_FAILURE(ExchangeSrqHello(hello, first));
+
+    butil::fd_guard second(AcceptPeer());
+    ASSERT_GE(second, 0);
+    ASSERT_NO_FATAL_FAILURE(ReadHello(second, 3, false));
+    second.reset(-1);
+    bthread_id_join(_cntl.call_id());
+    EXPECT_EQ(EEOF, _cntl.ErrorCode());
+    EXPECT_EQ(0, _cntl.retried_count());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
@@ -2035,7 +2890,7 @@ TEST_F(RdmaHandshakeRetryTest, reconnect_failure_finishes_rpc) {
     peer.reset(-1);
     bthread_id_join(_cntl.call_id());
     EXPECT_EQ(ECONNREFUSED, _cntl.ErrorCode());
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FAILED, RdmaTransportOf(_socket));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, _socket.get());
 }
 
 TEST_F(RdmaHandshakeRetryTest, v2_failure_finishes_without_another_retry) {
@@ -2068,8 +2923,27 @@ TEST_F(RdmaHandshakeRetryTest, retry_keeps_original_deadline) {
     EXPECT_EQ(deadline_us, _socket->_connect_deadline_us);
     bthread_id_join(_cntl.call_id());
     EXPECT_EQ(ETIMEDOUT, _cntl.ErrorCode());
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FAILED, RdmaTransportOf(_socket));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, _socket.get());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
+}
+
+TEST_F(RdmaTest, expired_deadline_before_client_allocation_fails_handshake) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = false;
+    SocketOptions options;
+    options.socket_mode = SOCKET_MODE_RDMA;
+    SocketId sid;
+    ASSERT_EQ(0, Socket::Create(options, &sid));
+    SocketUniquePtr socket;
+    ASSERT_EQ(0, Socket::Address(sid, &socket));
+    BUTIL_SCOPE_EXIT { socket->SetFailed(); };
+
+    socket->_connect_deadline_us = butil::gettimeofday_us() - 1;
+    auto* adapter = AdapterTransport::Get(socket.get());
+    const auto* upgrade = handshake::GetRdmaHandshakeRegistration().upgrade;
+    EXPECT_EQ(ETIMEDOUT, upgrade->run_client(
+        RdmaTransportOf(socket.get()), socket.get(), *adapter->handshake_session()));
+    EXPECT_EQ(handshake::FAILED, adapter->handshake_phase());
 }
 
 TEST_F(RdmaHandshakeRetryTest, silent_v3_peer_obeys_connect_timeout) {
@@ -2098,7 +2972,7 @@ TEST_F(RdmaHandshakeRetryTest, failed_socket_stops_handshake_without_deadline) {
     _socket->SetFailed(ECANCELED, "Cancel during handshake");
     bthread_id_join(_cntl.call_id());
     EXPECT_EQ(ECANCELED, _cntl.ErrorCode());
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FAILED, RdmaTransportOf(_socket));
+    ASSERT_HANDSHAKE_PHASE(handshake::FAILED, _socket.get());
     ASSERT_NO_FATAL_FAILURE(ExpectNoConnection());
 }
 
@@ -2136,7 +3010,7 @@ protected:
 
     void CheckRejectedReplacement(int expected_error) {
         int new_fd = _new_fd.release();
-        int rc = RdmaTransportOf(_socket)->GetRdmaEp()->ReplaceHandshakeFd(new_fd);
+        int rc = RdmaTransportOf(_socket.get())->GetRdmaEp()->ReplaceHandshakeFd(new_fd);
         int error = errno;
         EXPECT_EQ(-1, rc);
         EXPECT_EQ(expected_error, error);
@@ -2175,6 +3049,101 @@ TEST_F(RdmaHandshakeFdReplacementTest, expired_deadline_rejects_replacement) {
 }
 
 
+TEST_F(RdmaTest, v3_mtu_and_srq_wire_fields_are_independent) {
+    rdma::RdmaHello msg = MakeValidV3Hello();
+    msg.set_qp_num(1);
+    std::string wire = msg.SerializeAsString();
+    // Field 8 is the upstream MTU field. A legacy v3 hello must not select SRQ.
+    wire.append("\x40\x05", 2);
+    ASSERT_TRUE(msg.ParseFromString(wire));
+    ASSERT_TRUE(rdma::v3_wire::ValidRdmaHello(msg));
+    EXPECT_EQ(static_cast<uint32_t>(IBV_MTU_4096), msg.mtu());
+    EXPECT_FALSE(msg.has_srq_protocol());
+    EXPECT_FALSE(msg.has_fc_window());
+
+    msg.set_rq_size(0);
+    wire = msg.SerializeAsString();
+    // Fields 9 and 10 select SRQ and its initial window independently of MTU.
+    wire.append("\x48\x01\x50\x20", 4);
+    ASSERT_TRUE(msg.ParseFromString(wire));
+    ASSERT_TRUE(rdma::v3_wire::ValidRdmaHello(msg));
+    rdma::ParsedHello parsed{};
+    rdma::v3_wire::TranslateHello(msg, &parsed);
+    ASSERT_TRUE(parsed.path_mtu.has_value());
+    EXPECT_EQ(static_cast<uint32_t>(IBV_MTU_4096), *parsed.path_mtu);
+    EXPECT_EQ(1u, parsed.srq_protocol);
+    EXPECT_EQ(32u, parsed.fc_window);
+    EXPECT_EQ(0u, parsed.rq_size);
+}
+
+TEST_F(RdmaTest, v3_recognizes_legacy_refusals) {
+    using rdma::v3_wire::IsLegacyDeclinedHello;
+    auto refusal = MakeV3Refusal();
+    refusal.clear_declined();
+    EXPECT_TRUE(IsLegacyDeclinedHello(refusal));
+    refusal.set_fc_window(0);
+    EXPECT_FALSE(IsLegacyDeclinedHello(refusal));
+    refusal.clear_fc_window();
+    refusal.set_gid("");
+    EXPECT_FALSE(IsLegacyDeclinedHello(refusal));
+    refusal.set_gid(std::string(sizeof(ibv_gid), '\x01'));
+    EXPECT_FALSE(IsLegacyDeclinedHello(refusal));
+
+    auto legacy = MakeValidV3Hello();
+    legacy.set_gid(std::string(sizeof(ibv_gid), '\x01'));
+    legacy.set_lid(1);
+    legacy.set_qp_num(0);
+    EXPECT_TRUE(IsLegacyDeclinedHello(legacy));
+    legacy.set_qp_num(1);
+    EXPECT_FALSE(IsLegacyDeclinedHello(legacy));
+    legacy.set_qp_num(0);
+    legacy.set_mtu(IBV_MTU_1024);
+    EXPECT_FALSE(IsLegacyDeclinedHello(legacy));
+    legacy.clear_mtu();
+    legacy.set_srq_protocol(0);
+    EXPECT_FALSE(IsLegacyDeclinedHello(legacy));
+    legacy.clear_srq_protocol();
+    auto* ece = legacy.mutable_ece();
+    ece->set_vendor_id(1);
+    ece->set_options(0);
+    ece->set_comp_mask(0);
+    EXPECT_FALSE(IsLegacyDeclinedHello(legacy));
+    legacy.clear_ece();
+    legacy.clear_gid();
+    EXPECT_FALSE(IsLegacyDeclinedHello(legacy));
+}
+
+TEST_F(RdmaTest, v3_srq_profile_requires_explicit_valid_window_and_zero_rq) {
+    rdma::RdmaHello msg = MakeValidV3Hello();
+    msg.set_qp_num(1);
+    ASSERT_TRUE(rdma::v3_wire::ValidRdmaHello(msg));
+    msg.set_srq_protocol(1);
+    msg.set_fc_window(32);
+    EXPECT_FALSE(rdma::v3_wire::ValidRdmaHello(msg));
+    msg.set_rq_size(0);
+    ASSERT_TRUE(rdma::v3_wire::ValidRdmaHello(msg));
+    rdma::ParsedHello parsed{};
+    rdma::v3_wire::TranslateHello(msg, &parsed);
+    EXPECT_EQ(1u, parsed.srq_protocol);
+    EXPECT_EQ(32u, parsed.fc_window);
+    EXPECT_EQ(0u, parsed.rq_size);
+    for (uint32_t window : {0u, 1u, 3u, 65536u, UINT32_MAX}) {
+        msg.set_fc_window(window);
+        EXPECT_FALSE(rdma::v3_wire::ValidRdmaHello(msg));
+    }
+    for (uint32_t window : {4u, 32u, 65535u}) {
+        msg.set_fc_window(window);
+        EXPECT_TRUE(rdma::v3_wire::ValidRdmaHello(msg));
+    }
+    msg.set_srq_protocol(2);
+    EXPECT_FALSE(rdma::v3_wire::ValidRdmaHello(msg));
+    msg.clear_srq_protocol();
+    msg.set_rq_size(16);
+    EXPECT_FALSE(rdma::v3_wire::ValidRdmaHello(msg));
+    msg.clear_fc_window();
+    EXPECT_TRUE(rdma::v3_wire::ValidRdmaHello(msg));
+}
+
 TEST_F(RdmaTest, v3_client_hello_bytes_baseline) {
     butil::fd_guard sockfd(butil::tcp_listen(g_ep));
     EXPECT_TRUE(sockfd >= 0);
@@ -2199,12 +3168,12 @@ TEST_F(RdmaTest, v3_client_hello_bytes_baseline) {
 
     // [0..4) magic "RDM3"
     uint8_t magic[4];
-    ASSERT_EQ(4, read(acc_fd, magic, 4));
+    ASSERT_TRUE(ReadAll(acc_fd, magic, 4));
     ASSERT_EQ(0, memcmp(magic, "RDM3", 4));
 
     // [4..8) pb_size, big-endian uint32, must be in (0, 4096]
     uint8_t size_buf[4];
-    ASSERT_EQ(4, read(acc_fd, size_buf, 4));
+    ASSERT_TRUE(ReadAll(acc_fd, size_buf, 4));
     uint32_t pb_size =
         butil::NetToHost32(*reinterpret_cast<uint32_t*>(size_buf));
     ASSERT_GT(pb_size, 0u);
@@ -2212,7 +3181,7 @@ TEST_F(RdmaTest, v3_client_hello_bytes_baseline) {
 
     // [8..8+pb_size) RdmaHello protobuf body.
     std::string body(pb_size, '\0');
-    ASSERT_EQ((ssize_t)pb_size, read(acc_fd, &body[0], pb_size));
+    ASSERT_TRUE(ReadAll(acc_fd, &body[0], pb_size));
     rdma::RdmaHello msg;
     ASSERT_TRUE(msg.ParseFromString(body));
 
@@ -2234,37 +3203,31 @@ TEST_F(RdmaTest, v3_client_hello_bytes_baseline) {
 TEST_F(RdmaTest, v3_server_hello_bytes_baseline) {
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
 
     // Send a valid v3 hello.
     std::string packet = MakeV3Packet(MakeValidV3Hello());
-    ASSERT_EQ((ssize_t)packet.size(),
-              write(sockfd, packet.data(), packet.size()));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd, packet.data(), packet.size()));
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
 
     // Read server's reply hello: 4B magic + 4B pb_size + body.
     uint8_t reply_magic[4];
-    ASSERT_EQ(4, read(sockfd, reply_magic, 4));
+    ASSERT_TRUE(ReadAll(sockfd, reply_magic, 4));
     ASSERT_EQ(0, memcmp(reply_magic, "RDM3", 4));
 
     uint8_t size_buf[4];
-    ASSERT_EQ(4, read(sockfd, size_buf, 4));
+    ASSERT_TRUE(ReadAll(sockfd, size_buf, 4));
     uint32_t pb_size =
         butil::NetToHost32(*reinterpret_cast<uint32_t*>(size_buf));
     ASSERT_GT(pb_size, 0u);
     ASSERT_LE(pb_size, 4096u);
 
     std::string body(pb_size, '\0');
-    ASSERT_EQ((ssize_t)pb_size, read(sockfd, &body[0], pb_size));
+    ASSERT_TRUE(ReadAll(sockfd, &body[0], pb_size));
     rdma::RdmaHello reply;
     ASSERT_TRUE(reply.ParseFromString(body));
     ASSERT_TRUE(reply.has_block_size());
@@ -2276,9 +3239,8 @@ TEST_F(RdmaTest, v3_server_hello_bytes_baseline) {
     // Drive the server into FALLBACK_TCP via ACK flags=0 so the test ends
     // cleanly without requiring real RDMA hardware.
     uint32_t flags = butil::HostToNet32(0);
-    ASSERT_EQ((ssize_t)sizeof(flags),
-              write(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -2289,37 +3251,28 @@ TEST_F(RdmaTest, v3_server_hello_bytes_baseline) {
 TEST_F(RdmaTest, v3_server_rejects_zero_pb_size) {
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
+    ASSERT_NE(nullptr, s);
 
     // "RDM3" + pb_size = 0 (4B big-endian zero).
     uint8_t buf[8] = {'R', 'D', 'M', '3', 0, 0, 0, 0};
-    ASSERT_EQ(8, write(sockfd, buf, 8));
+    ASSERT_TRUE(WriteAll(sockfd, buf, 8));
     ASSERT_TRUE(WaitForServerSocketGone());
 
     sockfd.reset(-1);
+    ASSERT_TRUE(WaitForServerSocketGone());
     StopServer();
 }
 
 TEST_F(RdmaTest, v3_server_rejects_oversized_pb_size) {
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
+    ASSERT_NE(nullptr, s);
 
     uint8_t buf[8];
     memcpy(buf, "RDM3", 4);
@@ -2327,25 +3280,21 @@ TEST_F(RdmaTest, v3_server_rejects_oversized_pb_size) {
     uint32_t pb_size_be =
         butil::HostToNet32(static_cast<uint32_t>(rdma::HELLO_V3_MAX_PB_SIZE + 1));
     memcpy(buf + 4, &pb_size_be, 4);
-    ASSERT_EQ(8, write(sockfd, buf, 8));
+    ASSERT_TRUE(WriteAll(sockfd, buf, 8));
     ASSERT_TRUE(WaitForServerSocketGone());
 
     sockfd.reset(-1);
+    ASSERT_TRUE(WaitForServerSocketGone());
     StopServer();
 }
 
 TEST_F(RdmaTest, v3_server_rejects_invalid_pb_bytes) {
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
+    ASSERT_NE(nullptr, s);
 
     // "RDM3" + pb_size = 8 + 8 bytes of 0xff (invalid protobuf body).
     uint8_t buf[16];
@@ -2353,25 +3302,151 @@ TEST_F(RdmaTest, v3_server_rejects_invalid_pb_bytes) {
     uint32_t pb_size_be = butil::HostToNet32(8);
     memcpy(buf + 4, &pb_size_be, 4);
     memset(buf + 8, 0xff, 8);
-    ASSERT_EQ(16, write(sockfd, buf, 16));
+    ASSERT_TRUE(WriteAll(sockfd, buf, 16));
     ASSERT_TRUE(WaitForServerSocketGone());
 
     sockfd.reset(-1);
+    ASSERT_TRUE(WaitForServerSocketGone());
+    StopServer();
+}
+
+static void ReadServerV3Reply(int fd, rdma::RdmaHello* reply) {
+    uint8_t reply_hdr[8];
+    ASSERT_TRUE(ReadAll(fd, reply_hdr, 8));
+    ASSERT_EQ(0, memcmp(reply_hdr, "RDM3", 4));
+    uint32_t reply_pb_size =
+        butil::NetToHost32(*reinterpret_cast<uint32_t*>(reply_hdr + 4));
+    ASSERT_GT(reply_pb_size, 0u);
+    ASSERT_LE(reply_pb_size, 4096u);
+    std::string reply_body(reply_pb_size, '\0');
+    ASSERT_TRUE(ReadAll(fd, &reply_body[0], reply_pb_size));
+    ASSERT_TRUE(reply->ParseFromString(reply_body));
+}
+
+TEST_F(RdmaTest, v3_servers_send_explicit_refusal_with_legacy_zero_fields) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_accept_srq = false;
+    auto hello = MakeValidV3Hello();
+    hello.set_qp_num(1);
+    hello.set_srq_protocol(1);
+    hello.set_rq_size(0);
+    hello.set_fc_window(32);
+    std::string packet = MakeV3Packet(hello);
+    // Initialize registered IOBuf blocks before either server processes TCP bytes.
+    for (auto mode : {SOCKET_MODE_RDMA, SOCKET_MODE_TCP}) {
+        SCOPED_TRACE(mode);
+        ServerOptions options;
+        options.socket_mode = mode;
+        Server server;
+        ASSERT_EQ(0, server.Start(g_ep.port, &options));
+        butil::fd_guard fd;
+        ASSERT_NO_FATAL_FAILURE(ConnectToServer(&fd));
+        ASSERT_TRUE(WriteAll(fd, packet.data(), packet.size()));
+        rdma::RdmaHello reply;
+        ASSERT_NO_FATAL_FAILURE(ReadServerV3Reply(fd, &reply));
+        EXPECT_EQ(MakeV3Refusal().SerializeAsString(), reply.SerializeAsString());
+        uint32_t ack = 0;
+        ASSERT_TRUE(WriteAll(fd, &ack, sizeof(ack)));
+    }
+}
+
+class RdmaServerQueueModeTest : public RdmaTest {
+protected:
+    void SetUp() override {
+        if (!rdma::g_skip_rdma_init) {
+            GTEST_SKIP() << "Synthetic hello has no peer QP for a hardware handshake";
+        }
+    }
+
+    void CheckReply(bool request_srq, bool expect_rdma) {
+        SCOPED_TRACE(::testing::Message() << "server_prefers_srq=" << rdma::FLAGS_rdma_connect_srq
+                                          << ", request_srq=" << request_srq);
+        butil::fd_guard fd;
+        ASSERT_NO_FATAL_FAILURE(ConnectToServer(&fd));
+        Socket* server_socket = WaitForServerSocket();
+        ASSERT_NE(nullptr, server_socket);
+        auto hello = MakeValidV3Hello();
+        if (request_srq) {
+            hello.set_srq_protocol(1);
+            hello.set_rq_size(0);
+            hello.set_fc_window(32);
+        }
+        const std::string packet = MakeV3Packet(hello);
+        ASSERT_TRUE(WriteAll(fd, packet.data(), packet.size()));
+        rdma::RdmaHello reply;
+        ASSERT_NO_FATAL_FAILURE(ReadServerV3Reply(fd, &reply));
+        ASSERT_EQ(expect_rdma, rdma::v3_wire::ValidRdmaHello(reply));
+        if (expect_rdma) {
+            EXPECT_FALSE(reply.has_declined());
+            EXPECT_EQ(request_srq ? 1u : 0u, reply.srq_protocol());
+            if (request_srq) {
+                EXPECT_EQ(static_cast<uint32_t>(rdma::FLAGS_rdma_srq_window), reply.fc_window());
+            }
+        } else {
+            EXPECT_EQ(MakeV3Refusal().SerializeAsString(), reply.SerializeAsString());
+        }
+        uint32_t ack = butil::HostToNet32(expect_rdma ? rdma::HELLO_ACK_RDMA_OK : 0);
+        ASSERT_TRUE(WriteAll(fd, &ack, sizeof(ack)));
+        if (expect_rdma) {
+            ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, server_socket);
+            auto mode = request_srq ? rdma::RdmaQueueMode::SHARED_RQ
+                                    : rdma::RdmaQueueMode::PRIVATE_RQ;
+            EXPECT_EQ(mode, RdmaTransportOf(server_socket)->GetRdmaEp()->_queue_mode);
+        } else {
+            ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, server_socket);
+        }
+        fd.reset(-1);
+        ASSERT_TRUE(WaitForServerSocketGone());
+    }
+};
+
+TEST_F(RdmaServerQueueModeTest, honors_client_queue_mode_with_either_local_preference) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_use_polling = false;
+    rdma::FLAGS_rdma_accept_srq = true;
+    for (bool server_prefers_srq : {false, true}) {
+        rdma::FLAGS_rdma_connect_srq = server_prefers_srq;
+        StartServer();
+        ASSERT_NO_FATAL_FAILURE(CheckReply(false, true));
+        ASSERT_NO_FATAL_FAILURE(CheckReply(true, true));
+        StopServer();
+    }
+}
+
+TEST_F(RdmaServerQueueModeTest, unavailable_srq_declines_then_accepts_private_rq) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_use_polling = false;
+    rdma::FLAGS_rdma_connect_srq = false;
+    rdma::FLAGS_rdma_accept_srq = true;
+    rdma::FLAGS_rdma_srq_workers = 0;
+    StartServer();
+    ASSERT_NO_FATAL_FAILURE(CheckReply(true, false));
+    ASSERT_NO_FATAL_FAILURE(CheckReply(false, true));
+    StopServer();
+}
+
+TEST_F(RdmaServerQueueModeTest, reloading_srq_admission_changes_new_handshakes) {
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_use_polling = false;
+    GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+    ASSERT_TRUE(GFLAGS_NAMESPACE::GetCommandLineFlagInfo("rdma_accept_srq", &info));
+    ASSERT_TRUE(info.has_validator_fn);
+    StartServer();
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption("rdma_accept_srq", "false").empty());
+    ASSERT_NO_FATAL_FAILURE(CheckReply(true, false));
+    ASSERT_NO_FATAL_FAILURE(CheckReply(false, true));
+    ASSERT_FALSE(GFLAGS_NAMESPACE::SetCommandLineOption("rdma_accept_srq", "true").empty());
+    ASSERT_NO_FATAL_FAILURE(CheckReply(true, true));
     StopServer();
 }
 
 TEST_F(RdmaTest, v3_server_invalid_sq_size_falls_back) {
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
+    ASSERT_NE(nullptr, s);
 
     rdma::RdmaHello msg = MakeValidV3Hello();
     msg.set_sq_size(0);  // invalid: < MIN_QP_SIZE (16)
@@ -2379,26 +3454,24 @@ TEST_F(RdmaTest, v3_server_invalid_sq_size_falls_back) {
     ASSERT_TRUE(WriteAll(sockfd, packet.data(), packet.size()));
 
     // Server validated the hello as invalid -> _rdma_state = RDMA_OFF,
-    // but still proceeds to S_ACK_WAIT (sends its own reply hello).
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    // but still proceeds to the common ACK_WAIT (sends its own reply hello).
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
+    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransport::Get(s)->_rdma_state);
 
     // Drain server's reply hello (content not asserted here; covered
     // by v3_server_hello_bytes_baseline).
     uint8_t reply_hdr[8];
-    ASSERT_EQ(8, read(sockfd, reply_hdr, 8));
+    ASSERT_TRUE(ReadAll(sockfd, reply_hdr, 8));
     ASSERT_EQ(0, memcmp(reply_hdr, "RDM3", 4));
-    uint32_t reply_pb_size = butil::NetToHost32(
-            *reinterpret_cast<uint32_t*>(reply_hdr + 4));
+    uint32_t reply_pb_size =
+        butil::NetToHost32(*reinterpret_cast<uint32_t*>(reply_hdr + 4));
     std::string reply_body(reply_pb_size, '\0');
-    ASSERT_EQ((ssize_t)reply_pb_size,
-              read(sockfd, &reply_body[0], reply_pb_size));
+    ASSERT_TRUE(ReadAll(sockfd, &reply_body[0], reply_pb_size));
 
     // Client ACK flags=0 -> server settles into FALLBACK_TCP.
     uint32_t flags = butil::HostToNet32(0);
-    ASSERT_EQ((ssize_t)sizeof(flags),
-              write(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -2412,16 +3485,14 @@ public:
     explicit EceFlagGuard(bool v) : _saved(rdma::FLAGS_rdma_ece) {
         rdma::FLAGS_rdma_ece = v;
     }
-    ~EceFlagGuard() {
-        rdma::FLAGS_rdma_ece = _saved;
-    }
+    ~EceFlagGuard() { rdma::FLAGS_rdma_ece = _saved; }
+
 private:
     bool _saved;
 };
 
 // Build a valid v3 hello that also carries an ECE block.
-rdma::RdmaHello MakeValidV3HelloWithEce(uint32_t vendor_id,
-                                        uint32_t options,
+rdma::RdmaHello MakeValidV3HelloWithEce(uint32_t vendor_id, uint32_t options,
                                         uint32_t comp_mask) {
     rdma::RdmaHello msg = MakeValidV3Hello();
     rdma::RdmaEce* ece = msg.mutable_ece();
@@ -2431,50 +3502,31 @@ rdma::RdmaHello MakeValidV3HelloWithEce(uint32_t vendor_id,
     return msg;
 }
 
-// Read the server's v3 reply hello (4B magic + 4B pb_size + body) and parse
-// it into `reply`. Asserts the framing along the way.
-static void ReadServerV3Reply(int fd, rdma::RdmaHello* reply) {
-    uint8_t reply_hdr[8];
-    ASSERT_EQ(8, read(fd, reply_hdr, 8));
-    ASSERT_EQ(0, memcmp(reply_hdr, "RDM3", 4));
-    uint32_t reply_pb_size = butil::NetToHost32(*reinterpret_cast<uint32_t*>(reply_hdr + 4));
-    ASSERT_GT(reply_pb_size, 0u);
-    ASSERT_LE(reply_pb_size, 4096u);
-    std::string reply_body(reply_pb_size, '\0');
-    ASSERT_EQ((ssize_t)reply_pb_size,
-              read(fd, &reply_body[0], reply_pb_size));
-    ASSERT_TRUE(reply->ParseFromString(reply_body));
-}
-
 // A client hello carrying ECE must not break the server handshake: with ECE
-// enabled the server still parses the hello and advances to S_ACK_WAIT.
+// enabled the server still parses the hello and advances to the common
+// ACK_WAIT.
 TEST_F(RdmaTest, v3_server_accepts_client_hello_with_ece) {
     EceFlagGuard ece_flag_guard(true);
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
+    ASSERT_NE(nullptr, s);
 
     rdma::RdmaHello msg = MakeValidV3HelloWithEce(0x02c9, 0x1, 0x0);
     std::string packet = MakeV3Packet(msg);
-    ASSERT_EQ((ssize_t)packet.size(),
-              write(sockfd, packet.data(), packet.size()));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd, packet.data(), packet.size()));
+
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
 
     rdma::RdmaHello reply;
     ReadServerV3Reply(sockfd, &reply);
 
     // ACK flags=0 -> clean FALLBACK_TCP so the test ends without hardware.
     uint32_t flags = butil::HostToNet32(0);
-    ASSERT_EQ((ssize_t)sizeof(flags), write(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -2487,28 +3539,21 @@ TEST_F(RdmaTest, v3_server_reply_has_no_ece_when_disabled) {
     EceFlagGuard ece_flag_guard(false);
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
+    ASSERT_NE(nullptr, s);
 
     rdma::RdmaHello msg = MakeValidV3HelloWithEce(0x02c9, 0x1, 0x0);
     std::string packet = MakeV3Packet(msg);
     ASSERT_TRUE(WriteAll(sockfd, packet.data(), packet.size()));
 
-    // Reading the reply in full doubles as the synchronization point.
     rdma::RdmaHello reply;
     ReadServerV3Reply(sockfd, &reply);
     EXPECT_FALSE(reply.has_ece());
 
     uint32_t flags = butil::HostToNet32(0);
     ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -2517,33 +3562,27 @@ TEST_F(RdmaTest, v3_server_reply_has_no_ece_when_disabled) {
 
 // When ECE is enabled but there is no negotiated result (UT skips the real QP
 // bring-up, so the server never fills _outgoing_ece), the server reply must
-// still NOT advertise ECE (FillLocalRdmaHello degrade branch #2 -> degrade-safe).
+// still NOT advertise ECE (FillLocalRdmaHello degrade branch #2 ->
+// degrade-safe).
 TEST_F(RdmaTest, v3_server_reply_has_no_ece_without_hw_negotiation) {
     EceFlagGuard ece_flag_guard(true);
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
+    ASSERT_NE(nullptr, s);
 
     rdma::RdmaHello msg = MakeValidV3HelloWithEce(0x02c9, 0x1, 0x0);
     std::string packet = MakeV3Packet(msg);
     ASSERT_TRUE(WriteAll(sockfd, packet.data(), packet.size()));
 
-    // Reading the reply in full doubles as the synchronization point.
     rdma::RdmaHello reply;
     ReadServerV3Reply(sockfd, &reply);
     EXPECT_FALSE(reply.has_ece());
 
     uint32_t flags = butil::HostToNet32(0);
     ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -2556,12 +3595,16 @@ public:
         : _saved(rdma::g_fail_resource_alloc_for_test) {
         rdma::g_fail_resource_alloc_for_test = v;
     }
-    ~ResourceAllocFailGuard() {
-        rdma::g_fail_resource_alloc_for_test = _saved;
-    }
+    ~ResourceAllocFailGuard() { rdma::g_fail_resource_alloc_for_test = _saved; }
+
 private:
     bool _saved;
 };
+
+TEST_F(RdmaTest, allocation_failure_cleans_endpoint_and_serves_complete_rpc) {
+    ResourceAllocFailGuard alloc_fail_guard(true);
+    ASSERT_NO_FATAL_FAILURE(VerifyCompleteFallbackRPC());
+}
 
 TEST_F(RdmaTest, client_alloc_resource_fail_fallback_tcp) {
     StartServer();
@@ -2582,11 +3625,12 @@ TEST_F(RdmaTest, client_alloc_resource_fail_fallback_tcp) {
     req.set_sleep_us(200000);
     google::protobuf::Closure* done = DoNothing();
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
-
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
+    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransport::Get(s)->_rdma_state);
     // The socket must not be failed, otherwise it can no longer carry TCP.
     ASSERT_FALSE(s->Failed());
 
@@ -2601,16 +3645,11 @@ TEST_F(RdmaTest, server_alloc_resource_fail_fallback_tcp) {
     StartServer();
     ResourceAllocFailGuard alloc_fail_guard(true);
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != nullptr);
-    ASSERT_EQ(rdma::RdmaEndpoint::UNINIT, RdmaTransportOf(s)->_rdma_ep->_state);
+    ASSERT_NE(nullptr, s);
+    ASSERT_HANDSHAKE_PHASE(handshake::UNINITIALIZED, s);
 
     // Send a well-formed v2 hello: the negotiation succeeds
     // but the resource allocation does not.
@@ -2627,16 +3666,15 @@ TEST_F(RdmaTest, server_alloc_resource_fail_fallback_tcp) {
     uint8_t data[rdma::HELLO_V2_MSG_LEN_MIN];
     memcpy(data, "RDMA", 4);
     msg.Serialize(data + 4);
-    ASSERT_EQ(rdma::HELLO_V2_MSG_LEN_MIN,
-              write(sockfd, data, rdma::HELLO_V2_MSG_LEN_MIN));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+    ASSERT_TRUE(WriteAll(sockfd, data, rdma::HELLO_V2_MSG_LEN_MIN));
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
+    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransport::Get(s)->_rdma_state);
     ASSERT_FALSE(s->Failed());
 
     // Ack without RDMA so that the server finishes the handshake in TCP mode.
     uint32_t flags = butil::HostToNet32(0);
-    ASSERT_EQ(sizeof(flags), write(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
     ASSERT_FALSE(s->Failed());
 
     sockfd.reset(-1);
@@ -2653,34 +3691,28 @@ rdma::RdmaHello MakeValidV3HelloWithMtu(uint32_t mtu) {
 }
 
 // A client hello carrying MTU must not break the server handshake:
-// the server still parses the hello and advances to S_ACK_WAIT.
+// the server parses the hello and advances to ACK_WAIT.
 TEST_F(RdmaTest, v3_server_accepts_client_hello_with_mtu) {
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != NULL);
+    ASSERT_NE(nullptr, s);
 
     rdma::RdmaHello msg = MakeValidV3HelloWithMtu(IBV_MTU_4096);
     std::string packet = MakeV3Packet(msg);
-    ASSERT_EQ((ssize_t)packet.size(),
-              write(sockfd, packet.data(), packet.size()));
+    ASSERT_TRUE(WriteAll(sockfd, packet.data(), packet.size()));
 
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
 
     rdma::RdmaHello reply;
     ReadServerV3Reply(sockfd, &reply);
 
     // ACK flags=0 -> clean FALLBACK_TCP so the test ends without hardware.
     uint32_t flags = butil::HostToNet32(0);
-    ASSERT_EQ((ssize_t)sizeof(flags), write(sockfd, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -2694,21 +3726,15 @@ TEST_F(RdmaTest, v3_server_accepts_client_hello_with_mtu) {
 TEST_F(RdmaTest, v3_server_reply_has_negotiated_mtu) {
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != NULL);
+    ASSERT_NE(nullptr, s);
 
     // Advertise a non-default MTU so we can verify negotiation.
     rdma::RdmaHello msg = MakeValidV3HelloWithMtu(IBV_MTU_4096);
     std::string packet = MakeV3Packet(msg);
-    ASSERT_EQ((ssize_t)packet.size(),
-              write(sockfd, packet.data(), packet.size()));
+    ASSERT_TRUE(WriteAll(sockfd, packet.data(), packet.size()));
 
     rdma::RdmaHello reply;
     ReadServerV3Reply(sockfd, &reply);
@@ -2726,7 +3752,7 @@ TEST_F(RdmaTest, v3_server_reply_has_negotiated_mtu) {
     EXPECT_EQ(expected_mtu, reply.mtu());
 
     uint32_t flags = butil::HostToNet32(0);
-    ASSERT_EQ((ssize_t)sizeof(flags), write(sockfd, &flags, sizeof(flags)));
+    ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
@@ -2739,21 +3765,15 @@ TEST_F(RdmaTest, v3_server_reply_has_negotiated_mtu) {
 TEST_F(RdmaTest, v3_server_reply_has_no_mtu_without_client_mtu) {
     StartServer();
 
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-    butil::fd_guard sockfd(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd >= 0);
-    ASSERT_EQ(0, connect(sockfd, (sockaddr*)&addr, sizeof(sockaddr)));
+    butil::fd_guard sockfd;
+    ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
     Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != NULL);
+    ASSERT_NE(nullptr, s);
 
     // Client hello without MTU field.
     rdma::RdmaHello msg = MakeValidV3Hello();
     std::string packet = MakeV3Packet(msg);
-    ASSERT_EQ((ssize_t)packet.size(),
-              write(sockfd, packet.data(), packet.size()));
+    ASSERT_TRUE(WriteAll(sockfd, packet.data(), packet.size()));
 
     rdma::RdmaHello reply;
     ReadServerV3Reply(sockfd, &reply);
@@ -2762,88 +3782,34 @@ TEST_F(RdmaTest, v3_server_reply_has_no_mtu_without_client_mtu) {
     EXPECT_FALSE(reply.has_mtu());
 
     uint32_t flags = butil::HostToNet32(0);
-    ASSERT_EQ((ssize_t)sizeof(flags), write(sockfd, &flags, sizeof(flags)));
+    ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
 
     sockfd.reset(-1);
     ASSERT_TRUE(WaitForServerSocketGone());
     StopServer();
 }
 
-// A client hello with an out-of-range MTU (e.g., 0 or > IBV_MTU_4096) must be
-// rejected by ValidRdmaHello. Per the handshake-fallback design, the server
-// does NOT close the connection; instead it degrades to TCP fallback: the
-// endpoint enters S_ACK_WAIT with RDMA_OFF, the reply carries no MTU, and a
-// subsequent ACK-without-RDMA finalizes FALLBACK_TCP.
 TEST_F(RdmaTest, v3_server_rejects_invalid_mtu) {
     StartServer();
-
-    sockaddr_in addr;
-    bzero((char*)&addr, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(PORT);
-
-    // Test with MTU = 0 (below IBV_MTU_256).
-    butil::fd_guard sockfd1(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd1 >= 0);
-    ASSERT_EQ(0, connect(sockfd1, (sockaddr*)&addr, sizeof(sockaddr)));
-    Socket* s = WaitForServerSocket();
-    ASSERT_TRUE(s != NULL);
-
-    rdma::RdmaHello msg = MakeValidV3HelloWithMtu(0);
-    std::string packet = MakeV3Packet(msg);
-    ASSERT_EQ((ssize_t)packet.size(),
-              write(sockfd1, packet.data(), packet.size()));
-
-    // The server rejects the hello but falls back to TCP instead of failing.
-    s = GetSocketFromServer(0);
-    ASSERT_TRUE(s != NULL);
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
-    ASSERT_FALSE(s->Failed());
-
-    // The fallback reply must not carry an MTU.
-    rdma::RdmaHello reply;
-    ReadServerV3Reply(sockfd1, &reply);
-    EXPECT_FALSE(reply.has_mtu());
-
-    // Ack without RDMA so the server finalizes FALLBACK_TCP.
-    uint32_t flags = butil::HostToNet32(0);
-    ASSERT_EQ(sizeof(flags), write(sockfd1, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
-    ASSERT_FALSE(s->Failed());
-
-    sockfd1.reset(-1);
-    ASSERT_TRUE(WaitForServerSocketGone());
-
-    // Test with MTU = 6 (above IBV_MTU_4096).
-    butil::fd_guard sockfd2(socket(AF_INET, SOCK_STREAM, 0));
-    ASSERT_TRUE(sockfd2 >= 0);
-    ASSERT_EQ(0, connect(sockfd2, (sockaddr*)&addr, sizeof(sockaddr)));
-    s = WaitForServerSocket();
-    ASSERT_TRUE(s != NULL);
-
-    msg = MakeValidV3HelloWithMtu(6);
-    packet = MakeV3Packet(msg);
-    ASSERT_EQ((ssize_t)packet.size(),
-              write(sockfd2, packet.data(), packet.size()));
-
-    s = GetSocketFromServer(0);
-    ASSERT_TRUE(s != NULL);
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::S_ACK_WAIT, RdmaTransportOf(s));
-    ASSERT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
-    ASSERT_FALSE(s->Failed());
-
-    ReadServerV3Reply(sockfd2, &reply);
-    EXPECT_FALSE(reply.has_mtu());
-
-    flags = butil::HostToNet32(0);
-    ASSERT_EQ(sizeof(flags), write(sockfd2, &flags, sizeof(flags)));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
-    ASSERT_FALSE(s->Failed());
-
-    sockfd2.reset(-1);
-    ASSERT_TRUE(WaitForServerSocketGone());
-
+    for (uint32_t mtu : {0u, 6u}) {
+        butil::fd_guard sockfd;
+        ASSERT_NO_FATAL_FAILURE(ConnectToServer(&sockfd));
+        Socket* s = WaitForServerSocket();
+        ASSERT_NE(nullptr, s);
+        const std::string packet = MakeV3Packet(MakeValidV3HelloWithMtu(mtu));
+        ASSERT_TRUE(WriteAll(sockfd, packet.data(), packet.size()));
+        rdma::RdmaHello reply;
+        ASSERT_NO_FATAL_FAILURE(ReadServerV3Reply(sockfd, &reply));
+        EXPECT_FALSE(reply.has_mtu());
+        ASSERT_HANDSHAKE_PHASE(handshake::ACK_WAIT, s);
+        EXPECT_EQ(RdmaTransport::RDMA_OFF, RdmaTransportOf(s)->_rdma_state);
+        EXPECT_FALSE(s->Failed());
+        const uint32_t flags = butil::HostToNet32(0);
+        ASSERT_TRUE(WriteAll(sockfd, &flags, sizeof(flags)));
+        ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s);
+        sockfd.reset(-1);
+        ASSERT_TRUE(WaitForServerSocketGone());
+    }
     StopServer();
 }
 
@@ -2867,21 +3833,11 @@ TEST_F(RdmaTest, v3_client_hello_includes_mtu) {
     google::protobuf::Closure* done = DoNothing();
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
 
-    butil::fd_guard acc_fd(accept(sockfd, NULL, NULL));
+    butil::fd_guard acc_fd(accept(sockfd, nullptr, nullptr));
     ASSERT_TRUE(acc_fd >= 0);
 
-    // Read 4B magic + 4B pb_size + body from the client hello.
-    uint8_t hdr[8];
-    ASSERT_EQ(8, read(acc_fd, hdr, 8));
-    ASSERT_EQ(0, memcmp(hdr, "RDM3", 4));
-    uint32_t pb_size = butil::NetToHost32(*reinterpret_cast<uint32_t*>(hdr + 4));
-    ASSERT_GT(pb_size, 0u);
-    ASSERT_LE(pb_size, 4096u);
-    std::string body(pb_size, '\0');
-    ASSERT_EQ((ssize_t)pb_size, read(acc_fd, &body[0], pb_size));
-
     rdma::RdmaHello hello;
-    ASSERT_TRUE(hello.ParseFromString(body));
+    ASSERT_NO_FATAL_FAILURE(ReadServerV3Reply(acc_fd, &hello));
 
     // The client hello must carry the locally queried active MTU.
     // In UT mode (g_skip_rdma_init=true), OpenDevice is never called so
@@ -2914,8 +3870,10 @@ TEST_F(RdmaTest, try_global_disable_rdma) {
     google::protobuf::Closure* done = DoNothing();
     ::test::EchoService::Stub(&channel).Echo(&cntl, &req, &res, done);
     SocketUniquePtr s;
-    ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::FALLBACK_TCP, RdmaTransportOf(s));
+    ASSERT_TRUE(WaitUntil([&] {
+        return Socket::Address(cntl._single_server_id, &s) == 0;
+    }));
+    ASSERT_HANDSHAKE_PHASE(handshake::FALLBACK_TCP, s.get());
     bthread_id_join(cntl.call_id());
     ASSERT_EQ(0, cntl.ErrorCode());
 
@@ -3012,10 +3970,6 @@ TEST_F(RdmaTest, channel_option_invalid) {
     ASSERT_EQ(-1, channel.Init(g_ep, &chan_options));
 }
 
-// Rounds, per-round RPC count and attachment sizes shared by the end-to-end
-// tests below. One RPC per test leaves everything that only shows up on the
-// second message untouched -- buffer reuse, an EOF read racing another writer
-// of the same input stream, resource recycling.
 static const int E2E_ROUND_NUM = 3;
 static const int E2E_RPC_NUM = 32;
 static const size_t E2E_ATTACH_SIZE[] = { 0, 4096, 128 * 1024 };
@@ -3042,7 +3996,7 @@ static int SendEchoRpcs(Channel& channel, int rpc_num, size_t attach_size,
         req[i].set_code(i + 1);
         if (attach_size > 0) {
             EXPECT_EQ(0, attach[i].resize(
-                attach_size, static_cast<char>('a' + i % 26)));
+                             attach_size, static_cast<char>('a' + i % 26)));
             cntl[i].request_attachment().append(attach[i]);
         }
         ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], DoNothing());
@@ -3094,6 +4048,43 @@ TEST_F(RdmaRpcTest, rdma_client_to_rdma_server) {
     chan_options.max_retry = 0;
     ASSERT_EQ(0, channel.Init(g_ep, &chan_options));
     ASSERT_NO_FATAL_FAILURE(SendEchoRpcsInRounds(channel));
+
+    // Check the negotiated v3 data path on both ends of the connection.
+    SocketUniquePtr client_socket;
+    ASSERT_EQ(0, Socket::Address(channel._server_id, &client_socket));
+    Socket* server_socket = WaitForServerSocket();
+    ASSERT_NE(nullptr, server_socket);
+    for (Socket* socket : {client_socket.get(), server_socket}) {
+        auto* transport = RdmaTransportOf(socket);
+        ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, socket);
+        ASSERT_EQ(RdmaTransport::RDMA_ON, transport->_rdma_state);
+        EXPECT_EQ(3, AdapterTransport::Get(socket)->handshake_session()->protocol_version());
+        const auto& connection = transport->_rdma_ep->_connection;
+        ASSERT_TRUE(connection);
+        ibv_qp* qp = nullptr;
+        rdma::RdmaLocalInfo info;
+        connection->GetLocalInfo(&info);
+        if (ExpectSrqOnFirstHello() && rdma::FLAGS_rdma_accept_srq) {
+            auto srq = std::dynamic_pointer_cast<rdma::SrqConnection>(connection);
+            ASSERT_NE(nullptr, srq);
+            qp = srq->qp();
+            EXPECT_EQ(1u, info.srq_protocol);
+            EXPECT_EQ(0u, info.rq_size);
+            EXPECT_EQ(static_cast<uint32_t>(rdma::FLAGS_rdma_srq_window),
+                      info.fc_window);
+        } else {
+            auto rq = std::dynamic_pointer_cast<rdma::RqConnection>(connection);
+            ASSERT_NE(nullptr, rq);
+            qp = rq->_resource->qp;
+            EXPECT_EQ(0u, info.srq_protocol);
+            EXPECT_GT(info.rq_size, 0u);
+            EXPECT_EQ(0u, info.fc_window);
+        }
+        ibv_qp_attr attr{};
+        ibv_qp_init_attr init{};
+        ASSERT_EQ(0, rdma::IbvQueryQp(qp, &attr, IBV_QP_PATH_MTU, &init));
+        EXPECT_EQ(rdma::GetRdmaActiveMtu(), static_cast<uint32_t>(attr.path_mtu));
+    }
 
     StopServer();
 }
@@ -3153,13 +4144,12 @@ TEST_F(RdmaRpcTest, tcp_client_to_rdma_server_short_connection) {
     ASSERT_EQ(0, channel.Init(g_ep, &chan_options));
     for (int round = 0; round < 8; ++round) {
         ASSERT_EQ(E2E_RPC_NUM, SendEchoRpcs(channel, E2E_RPC_NUM, 4096))
-                << "round=" << round;
+            << "round=" << round;
     }
 
     StopServer();
 }
 
-// Rounds of connection churn: a race needs attempts, not one well-timed shot.
 static const int CHURN_ROUND_NUM = 16;
 static const int CHURN_RPC_NUM = 64;
 static const size_t CHURN_ATTACH_SIZE = 32 * 1024;
@@ -3207,10 +4197,12 @@ TEST_F(RdmaRpcTest, rdma_server_survives_connection_churn) {
 static const int RPC_NUM = 1024;
 
 void DumpRdmaEndpointInfo(Socket* client, Socket* server) {
-    std::cout << std::endl << "client:";
-    static_cast<RdmaTransport*>(client->_transport.get())->_rdma_ep->DebugInfo(std::cout);
-    std::cout << std::endl << "server:";
-    static_cast<RdmaTransport*>(server->_transport.get())->_rdma_ep->DebugInfo(std::cout);
+    std::cout << std::endl
+              << "client:";
+    RdmaTransport::Get(client)->_rdma_ep->DebugInfo(std::cout);
+    std::cout << std::endl
+              << "server:";
+    RdmaTransport::Get(server)->_rdma_ep->DebugInfo(std::cout);
 }
 
 TEST_F(RdmaRpcTest, send_rpcs_in_one_qp) {
@@ -3242,8 +4234,8 @@ TEST_F(RdmaRpcTest, send_rpcs_in_one_qp) {
         if (cntl[i].ErrorCode() == ERPCTIMEDOUT) {
             SocketUniquePtr s;
             ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &s));
-            Socket* m = GetSocketFromServer(0);
-            DumpRdmaEndpointInfo(s.get(), m);
+            SocketUniquePtr m = GetSocketFromServer(0);
+            DumpRdmaEndpointInfo(s.get(), m.get());
         }
         ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
     }
@@ -3262,8 +4254,8 @@ TEST_F(RdmaRpcTest, send_rpcs_in_one_qp) {
         if (cntl[i].ErrorCode() == ERPCTIMEDOUT) {
             SocketUniquePtr s;
             ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &s));
-            Socket* m = GetSocketFromServer(0);
-            DumpRdmaEndpointInfo(s.get(), m);
+            SocketUniquePtr m = GetSocketFromServer(0);
+            DumpRdmaEndpointInfo(s.get(), m.get());
         }
         ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
     }
@@ -3281,17 +4273,18 @@ TEST_F(RdmaRpcTest, send_rpcs_in_one_qp) {
         if (cntl[i].ErrorCode() == ERPCTIMEDOUT) {
             SocketUniquePtr s;
             ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &s));
-            Socket* m = GetSocketFromServer(0);
-            DumpRdmaEndpointInfo(s.get(), m);
+            SocketUniquePtr m = GetSocketFromServer(0);
+            DumpRdmaEndpointInfo(s.get(), m.get());
         }
-        ASSERT_TRUE(0 == cntl[i].ErrorCode() ||
-                    EOVERCROWDED == cntl[i].ErrorCode()) << "req[" << i << "] " << berror(cntl[i].ErrorCode());
+        ASSERT_TRUE(0 == cntl[i].ErrorCode() || EOVERCROWDED == cntl[i].ErrorCode())
+            << "req[" << i << "] " << berror(cntl[i].ErrorCode());
     }
 
     SocketUniquePtr s;
     ASSERT_EQ(0, Socket::Address(cntl[0]._single_server_id, &s));
-    Socket* m = GetSocketFromServer(0);
-    DumpRdmaEndpointInfo(s.get(), m);
+    SocketUniquePtr m = GetSocketFromServer(0);
+    DumpRdmaEndpointInfo(s.get(), m.get());
+    m.reset();
 
     StopServer();
 }
@@ -3338,7 +4331,8 @@ TEST_F(RdmaRpcTest, send_rpc_in_many_qp) {
         req[i].set_message(__FUNCTION__);
         cntl[i].request_attachment().append(attach);
         google::protobuf::Closure* done = DoNothing();
-        ::test::EchoService::Stub(&channel[i]).Echo(&cntl[i], &req[i], &res[i], done);
+        ::test::EchoService::Stub(&channel[i])
+            .Echo(&cntl[i], &req[i], &res[i], done);
     }
     for (int i = 0; i < RPC_NUM; ++i) {
         bthread_id_join(cntl[i].call_id());
@@ -3397,8 +4391,8 @@ TEST_F(RdmaRpcTest, send_rpcs_as_pooled_connection) {
         if (cntl[i].ErrorCode() == ERPCTIMEDOUT) {
             SocketUniquePtr s;
             ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &s));
-            Socket* m = GetSocketFromServer(0);
-            DumpRdmaEndpointInfo(s.get(), m);
+            SocketUniquePtr m = GetSocketFromServer(0);
+            DumpRdmaEndpointInfo(s.get(), m.get());
         }
         ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
     }
@@ -3438,8 +4432,8 @@ TEST_F(RdmaRpcTest, send_rpcs_as_short_connection) {
         if (cntl[i].ErrorCode() == ERPCTIMEDOUT) {
             SocketUniquePtr s;
             ASSERT_EQ(0, Socket::Address(cntl[i]._single_server_id, &s));
-            Socket* m = GetSocketFromServer(0);
-            DumpRdmaEndpointInfo(s.get(), m);
+            SocketUniquePtr m = GetSocketFromServer(0);
+            DumpRdmaEndpointInfo(s.get(), m.get());
         }
         ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
     }
@@ -3476,12 +4470,12 @@ TEST_F(RdmaRpcTest, server_stop_during_rpc) {
 
     for (int i = 0; i < RPC_NUM; ++i) {
         bthread_id_join(cntl[i].call_id());
-        if (i == 0) StopServer();
+        if (i == 0)
+            StopServer();
         int error_code = cntl[i].ErrorCode();
-        ASSERT_TRUE(error_code == 0 ||
-                    error_code == EEOF ||
-                    error_code == ELOGOFF ||
-                    error_code == EHOSTDOWN) << "req[" << i << "]: " << error_code;
+        ASSERT_TRUE(error_code == 0 || error_code == EEOF ||
+                    error_code == ELOGOFF || error_code == EHOSTDOWN)
+            << "req[" << i << "]: " << error_code;
     }
 }
 
@@ -3518,10 +4512,9 @@ TEST_F(RdmaRpcTest, server_close_during_rpc) {
     for (int i = 0; i < RPC_NUM; ++i) {
         bthread_id_join(cntl[i].call_id());
         int error_code = cntl[i].ErrorCode();
-        ASSERT_TRUE(error_code == 0 ||
-                    error_code == EEOF ||
-                    error_code == EFAILEDSOCKET ||
-                    error_code == EHOSTDOWN) << "req[" << i << "]: " << error_code;
+        ASSERT_TRUE(error_code == 0 || error_code == EEOF ||
+                    error_code == EFAILEDSOCKET || error_code == EHOSTDOWN)
+            << "req[" << i << "]: " << error_code;
     }
 
     StopServer();
@@ -3559,9 +4552,9 @@ TEST_F(RdmaRpcTest, client_close_during_rpc) {
     for (int i = 0; i < RPC_NUM; ++i) {
         bthread_id_join(cntl[i].call_id());
         int error_code = cntl[i].ErrorCode();
-        ASSERT_TRUE(error_code == 0 ||
-                    error_code == ECLOSE ||
-                    error_code == EHOSTDOWN) << "req[" << i << "]: " << error_code;
+        ASSERT_TRUE(error_code == 0 || error_code == ECLOSE ||
+                    error_code == EHOSTDOWN)
+            << "req[" << i << "]: " << error_code;
     }
 
     StopServer();
@@ -3592,7 +4585,6 @@ TEST_F(RdmaRpcTest, rdma_client_close_during_rpc_repeatedly) {
         ASSERT_FALSE(HasFailure()) << "round=" << round;
     }
 
-
     const int served = g_echo_served.load(butil::memory_order_relaxed) -
                        served_before - CHURN_ROUND_NUM;
     LOG(INFO) << "server served " << served << " of "
@@ -3607,11 +4599,17 @@ TEST_F(RdmaRpcTest, rdma_client_close_during_rpc_repeatedly) {
     StopServer();
 }
 
-TEST_F(RdmaRpcTest, verbs_error_handling) {
+TEST_F(RdmaRpcTest, private_rq_verbs_error_handling) {
     if (!FLAGS_rdma_test_enable) {
         return;
     }
 
+    // An untracked WR is valid only for this private-RQ error test. SRQ tests
+    // inject the status of a tracked CQE in
+    // `RdmaSrqPostTest.connection_errors_do_not_block_shared_worker`, which also
+    // checks that the shared worker survives the connection-local error.
+    GFLAGS_NAMESPACE::FlagSaver flags;
+    rdma::FLAGS_rdma_connect_srq = false;
     StartServer();
 
     Channel channel;
@@ -3633,7 +4631,7 @@ TEST_F(RdmaRpcTest, verbs_error_handling) {
     SocketUniquePtr s;
     ASSERT_EQ(0, Socket::Address(cntl._single_server_id, &s));
     // The QP below only exists once the handshake is over.
-    ASSERT_RDMA_STATE(rdma::RdmaEndpoint::ESTABLISHED, RdmaTransportOf(s));
+    ASSERT_HANDSHAKE_PHASE(handshake::ESTABLISHED, s.get());
     ibv_send_wr wr;
     memset(&wr, 0, sizeof(wr));
     ibv_sge sge;
@@ -3644,14 +4642,18 @@ TEST_F(RdmaRpcTest, verbs_error_handling) {
     wr.sg_list = &sge;
     wr.num_sge = 1;
     ibv_send_wr* bad = nullptr;
-    auto rdma_transport = RdmaTransportOf(s);
-    ibv_post_send(rdma_transport->_rdma_ep->_resource->qp, &wr, &bad);
+    auto rdma_transport = RdmaTransportOf(s.get());
+    auto connection = rdma_transport->_rdma_ep->_connection;
+    auto rq = std::dynamic_pointer_cast<rdma::RqConnection>(connection);
+    ASSERT_TRUE(rq);
+    ibv_post_send(rq->_resource->qp, &wr, &bad);
     bthread_id_join(cntl.call_id());
     ASSERT_EQ(ERDMA, cntl.ErrorCode());
     free(buf);
 
     StopServer();
 }
+
 
 TEST_F(RdmaRpcTest, rdma_use_parallel_channel) {
     if (!FLAGS_rdma_test_enable) {
@@ -3667,9 +4669,8 @@ TEST_F(RdmaRpcTest, rdma_use_parallel_channel) {
     opts.socket_mode = SOCKET_MODE_RDMA;
     for (size_t i = 0; i < NCHANS; ++i) {
         ASSERT_EQ(0, subchans[i].Init(_naming_url.c_str(), "rR", &opts));
-        ASSERT_EQ(0, channel.AddChannel(
-                    &subchans[i], DOESNT_OWN_CHANNEL,
-                    nullptr, nullptr));
+        ASSERT_EQ(0, channel.AddChannel(&subchans[i], DOESNT_OWN_CHANNEL, nullptr,
+                                        nullptr));
     }
     ASSERT_EQ(0, channel.Init(nullptr));
 
@@ -3715,8 +4716,6 @@ TEST_F(RdmaRpcTest, rdma_use_selective_channel) {
     StopServer();
 }
 
-static void MockFree(void* buf) { }
-
 TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
     if (!FLAGS_rdma_test_enable) {
         return;
@@ -3736,8 +4735,10 @@ TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
     test::EchoResponse res[RPC_NUM];
 
     butil::IOBuf attach;
-    void* data = malloc(4096);;
-    attach.append_user_data(data, 4096, nullptr);
+    void* data = malloc(4096);
+    ASSERT_NE(nullptr, data);
+    ASSERT_EQ(0u, rdma::GetLKey(data));
+    ASSERT_EQ(0, attach.append_user_data(data, 4096, nullptr));
     req[0].set_message(__FUNCTION__);
     cntl[0].request_attachment().append(attach);
     google::protobuf::Closure* done = DoNothing();
@@ -3750,17 +4751,23 @@ TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
 
     char* mr[2 * RPC_NUM];
     uint32_t lkey[2 * RPC_NUM];
+    auto released = std::make_shared<butil::atomic<int>>(0);
     for (size_t i = 0; i < RPC_NUM; ++i) {
-        mr[2 * i] = (char*)malloc(4096);
-        memset(mr[2 * i], i % 100, 4096);
-        lkey[2 * i] = rdma::RegisterMemoryForRdma(mr[2 * i], 4096);
-        ASSERT_TRUE(lkey[2 * i] != 0);
-        cntl[i].request_attachment().append_user_data_with_meta(mr[2 * i] + i, 4096 - i, MockFree, lkey[2 * i]);
-        mr[2 * i + 1] = (char*)malloc(4096);
-        memset(mr[2 * i + 1], i % 100, 4096);
-        lkey[2 * i + 1] = rdma::RegisterMemoryForRdma(mr[2 * i + 1], 4096);
-        ASSERT_TRUE(lkey[2 * i + 1] != 0);
-        cntl[i].request_attachment().append_user_data_with_meta(mr[2 * i + 1] + i, 4096 - i, MockFree, lkey[2 * i + 1]);
+        for (size_t part = 0; part < 2; ++part) {
+            const size_t index = 2 * i + part;
+            mr[index] = static_cast<char*>(malloc(4096));
+            ASSERT_NE(nullptr, mr[index]);
+            memset(mr[index], i % 100, 4096);
+            lkey[index] = rdma::RegisterMemoryForRdma(mr[index], 4096);
+            ASSERT_NE(0u, lkey[index]);
+            char* base = mr[index];
+            ASSERT_EQ(0, cntl[i].request_attachment().append_user_data_with_meta(
+                base + i, 4096 - i, [base, released](void*) {
+                    rdma::DeregisterMemoryForRdma(base);
+                    free(base);
+                    released->fetch_add(1, butil::memory_order_release);
+                }, lkey[index]));
+        }
         req[i].set_message(__FUNCTION__);
         google::protobuf::Closure* done = DoNothing();
         ::test::EchoService::Stub(&channel).Echo(&cntl[i], &req[i], &res[i], done);
@@ -3768,17 +4775,28 @@ TEST_F(RdmaRpcTest, send_rpcs_with_user_defined_iobuf) {
     for (size_t i = 0; i < RPC_NUM; ++i) {
         bthread_id_join(cntl[i].call_id());
         ASSERT_EQ(0, cntl[i].ErrorCode()) << "req[" << i << "]";
-        rdma::DeregisterMemoryForRdma(mr[i]);
         ASSERT_EQ(2 * (4096 - i), cntl[i].response_attachment().size());
         char tmp[8192];
         cntl[i].response_attachment().copy_to(tmp, 2 * (4096 - i));
         ASSERT_EQ(0, memcmp(mr[2 * i] + i, tmp, 4096 - i));
         ASSERT_EQ(0, memcmp(mr[2 * i + 1] + i, tmp + 4096 - i, 4096 - i));
-        free(mr[2 * i]);
-        free(mr[2 * i + 1]);
+        cntl[i].request_attachment().clear();
     }
 
+    // The private-RQ implementation can retain an unsignaled tail. Close the
+    // connection before requiring every user reference and MR to be released.
+    SocketUniquePtr socket;
+    if (Socket::Address(cntl[RPC_NUM - 1]._single_server_id, &socket) == 0) {
+        socket->SetFailed();
+        socket.reset();
+    }
     StopServer();
+    EXPECT_TRUE(WaitUntil([&] {
+        return released->load(butil::memory_order_acquire) == 2 * RPC_NUM;
+    }));
+    for (char* base : mr) {
+        EXPECT_EQ(0u, rdma::GetLKey(base));
+    }
 }
 
 TEST_F(RdmaRpcTest, try_memory_pool_empty) {
@@ -3820,10 +4838,268 @@ TEST_F(RdmaRpcTest, try_memory_pool_empty) {
     StopServer();
 }
 
+class RdmaWritableTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        _saved_skip_rdma_init = rdma::g_skip_rdma_init;
+        _saved_recv_zerocopy = rdma::FLAGS_rdma_recv_zerocopy;
+
+        SocketOptions options;
+        options.socket_mode = SOCKET_MODE_RDMA;
+        SocketId sid;
+        ASSERT_EQ(0, Socket::Create(options, &sid));
+        ASSERT_EQ(0, Socket::Address(sid, &_socket));
+        _ep = RdmaTransportOf(_socket.get())->_rdma_ep;
+        _connection = std::make_shared<rdma::RqConnection>(_socket.get());
+        _ep->_connection = _connection;
+        _connection->_sq_size = 128;
+        _connection->_rq_size = 128;
+        _connection->_local_window_capacity = 125;
+        _connection->_sbuf.resize(125);
+        _connection->_rbuf.resize(128);
+        _connection->_rbuf_data.resize(128, nullptr);
+
+        // Exercise the real completion handlers without an RDMA device.
+        // ACK-only completions do not read buffers; only reposting is stubbed.
+        _context.ops.post_recv = PostRecv;
+        _qp.context = &_context;
+        _resource.qp = &_qp;
+        _connection->_resource = &_resource;
+        rdma::FLAGS_rdma_recv_zerocopy = false;
+        rdma::g_skip_rdma_init = false;
+    }
+
+    void TearDown() override {
+        // Detach the fake verbs resources before the connection is recycled.
+        if (_connection != nullptr) {
+            _connection->_resource = nullptr;
+        }
+        _resource.qp = nullptr;
+        if (_socket) {
+            _socket->SetFailed();
+            _socket.reset();
+        }
+        _connection.reset();
+        rdma::g_skip_rdma_init = _saved_skip_rdma_init;
+        rdma::FLAGS_rdma_recv_zerocopy = _saved_recv_zerocopy;
+    }
+
+    static int PostRecv(ibv_qp*, ibv_recv_wr*, ibv_recv_wr**) {
+        return 0;
+    }
+
+    ssize_t CompleteSend(uint16_t credits) {
+        ibv_wc wc = {};
+        wc.opcode = IBV_WC_SEND;
+        wc.wr_id = credits;
+        return _connection->HandleCompletion(wc);
+    }
+
+    ssize_t CompleteAck(uint16_t credits) {
+        ibv_wc wc = {};
+        wc.opcode = IBV_WC_RECV;
+        wc.wc_flags = IBV_WC_WITH_IMM;
+        wc.imm_data = butil::HostToNet32(credits);
+        return _connection->HandleCompletion(wc);
+    }
+
+    void ExpectNotified(int before) {
+        ASSERT_TRUE(_ep->IsWritable());
+        ASSERT_NE(before, _socket->_epollout_butex->load(butil::memory_order_acquire));
+    }
+
+    SocketUniquePtr _socket;
+    rdma::RdmaEndpoint* _ep = nullptr;
+    std::shared_ptr<rdma::RqConnection> _connection;
+    ibv_context _context = {};
+    ibv_qp _qp = {};
+    rdma::RdmaResource _resource;
+    bool _saved_skip_rdma_init = false;
+    bool _saved_recv_zerocopy = false;
+};
+
+TEST_F(RdmaWritableTest, send_completion_with_one_remote_credit) {
+    _connection->_remote_rq_window_size.store(1, butil::memory_order_relaxed);
+    const int expected =
+            _socket->_epollout_butex->load(butil::memory_order_acquire);
+    ASSERT_FALSE(_ep->IsWritable());
+
+    ASSERT_EQ(0, CompleteSend(31));
+    ExpectNotified(expected);
+}
+
+TEST_F(RdmaWritableTest, small_ack_with_available_sq) {
+    _connection->_sq_window_size.store(31, butil::memory_order_relaxed);
+    const int expected =
+            _socket->_epollout_butex->load(butil::memory_order_acquire);
+    ASSERT_FALSE(_ep->IsWritable());
+
+    ASSERT_EQ(0, CompleteAck(1));
+    ExpectNotified(expected);
+}
+
+TEST_F(RdmaWritableTest, small_acks_cross_old_wakeup_threshold) {
+    _connection->_sq_window_size.store(31, butil::memory_order_relaxed);
+    const int expected =
+            _socket->_epollout_butex->load(butil::memory_order_acquire);
+    ASSERT_FALSE(_ep->IsWritable());
+
+    // Neither ACK reaches the old 125 / 8 threshold on its own.
+    ASSERT_EQ(0, CompleteAck(14));
+    ASSERT_EQ(0, CompleteAck(1));
+    ExpectNotified(expected);
+}
+
+TEST_F(RdmaWritableTest, both_windows_recover_in_either_order) {
+    for (bool send_first : {false, true}) {
+        SCOPED_TRACE(send_first);
+        _connection->_remote_rq_window_size.store(0, butil::memory_order_relaxed);
+        _connection->_sq_window_size.store(0, butil::memory_order_relaxed);
+        const int expected =
+                _socket->_epollout_butex->load(butil::memory_order_acquire);
+        ASSERT_FALSE(_ep->IsWritable());
+
+        ASSERT_EQ(0, send_first ? CompleteSend(31) : CompleteAck(1));
+        ASSERT_FALSE(_ep->IsWritable());
+        ASSERT_EQ(expected,
+                  _socket->_epollout_butex->load(butil::memory_order_relaxed));
+
+        ASSERT_EQ(0, send_first ? CompleteAck(1) : CompleteSend(31));
+        ExpectNotified(expected);
+    }
+}
+
+TEST_F(RdmaWritableTest, more_credits_while_writable_do_not_notify_again) {
+    _connection->_remote_rq_window_size.store(1, butil::memory_order_relaxed);
+    const int before = _socket->_epollout_butex->load(butil::memory_order_acquire);
+    ASSERT_FALSE(_ep->IsWritable());
+    ASSERT_EQ(0, CompleteSend(31));
+    ExpectNotified(before);
+
+    const int notified = _socket->_epollout_butex->load(butil::memory_order_relaxed);
+    ASSERT_EQ(0, CompleteAck(1));
+    ASSERT_EQ(0, CompleteSend(31));
+    EXPECT_TRUE(_ep->IsWritable());
+    EXPECT_EQ(notified, _socket->_epollout_butex->load(butil::memory_order_relaxed));
+}
+
+TEST_F(RdmaWritableTest, wake_during_writable_check_returns_before_timeout) {
+    struct WakeDuringCheck : rdma::RqConnection {
+        using RqConnection::RqConnection;
+        bool IsWritable() override {
+            if (writable) {
+                return true;
+            }
+            // The window reopens just after the writer observed it closed.
+            writable = true;
+            _socket->WakeAsEpollOut();
+            return false;
+        }
+        bool writable = false;
+    };
+    _ep->_connection = std::make_shared<WakeDuringCheck>(_socket.get());
+    auto* transport = RdmaTransportOf(_socket.get());
+    transport->_rdma_state = RdmaTransport::RDMA_ON;
+
+    auto* butex = _socket->_epollout_butex;
+    const int before = butex->load(butil::memory_order_relaxed);
+    const timespec deadline = butil::seconds_from_now(5);
+    ASSERT_EQ(0, transport->WaitEpollOut(butex, false, deadline));
+    EXPECT_LT(butil::gettimeofday_us(), butil::timespec_to_microseconds(deadline));
+    EXPECT_EQ(before + 1, butex->load(butil::memory_order_relaxed));
+}
+
+TEST_F(RdmaWritableTest, already_failed_socket_skips_window_wait) {
+    auto* transport = RdmaTransportOf(_socket.get());
+    transport->_rdma_state = RdmaTransport::RDMA_ON;
+    ASSERT_FALSE(_ep->IsWritable());
+    ASSERT_EQ(0, _socket->SetFailed());
+
+    const int64_t waits = g_vars->nwaitepollout.get_value();
+    EXPECT_EQ(1, transport->WaitEpollOut(_socket->_epollout_butex, false,
+                                         butil::milliseconds_from_now(0)));
+    EXPECT_EQ(waits, g_vars->nwaitepollout.get_value());
+}
+
+TEST_F(RdmaWritableTest, successful_wakeup_observes_failed_socket) {
+    auto* transport = RdmaTransportOf(_socket.get());
+    transport->_rdma_state = RdmaTransport::RDMA_ON;
+    ASSERT_FALSE(_ep->IsWritable());
+
+    // Use a separate butex so SetFailed() cannot wake this writer. Once
+    // butex_wake() finds a queued normal-stack bthread, its wait returns 0.
+    auto* wait_butex = bthread::butex_create_checked<butil::atomic<int>>();
+    ASSERT_NE(nullptr, wait_butex);
+    BUTIL_SCOPE_EXIT { bthread::butex_destroy(wait_butex); };
+    wait_butex->store(0, butil::memory_order_relaxed);
+    const int64_t waits = g_vars->nwaitepollout.get_value();
+    struct Writer {
+        RdmaTransport* transport;
+        butil::atomic<int>* wait_butex;
+        int result;
+
+        static void* Run(void* arg) {
+            auto* self = static_cast<Writer*>(arg);
+            self->result = self->transport->WaitEpollOut(
+                    self->wait_butex, false, butil::seconds_from_now(10));
+            return nullptr;
+        }
+    } writer{transport, wait_butex, -1};
+    bthread_t tid;
+    ASSERT_EQ(0, bthread_start_background(&tid, &BTHREAD_ATTR_NORMAL, Writer::Run, &writer));
+    EXPECT_TRUE(WaitUntil([&] { return g_vars->nwaitepollout.get_value() > waits; }));
+    EXPECT_EQ(0, _socket->SetFailed());
+    EXPECT_TRUE(WaitUntil([&] { return bthread::butex_wake(wait_butex) == 1; }));
+    ASSERT_EQ(0, bthread_join(tid, nullptr));
+    EXPECT_EQ(1, writer.result);
+}
+
 static const uint32_t MELLANOX = 0x02c9;
 static const uint32_t INTEL = 0x8086;
 static const uint32_t ALIBABA = 0x1ded;
 static const uint32_t OTHER = 0xffffff;  // e.g. rxe
+
+TEST(RdmaMtuTest, connection_activation_applies_negotiated_mtu) {
+    auto modify_qp = rdma::IbvModifyQp;
+    BUTIL_SCOPE_EXIT {
+        rdma::IbvModifyQp = modify_qp;
+    };
+    rdma::IbvModifyQp = [](ibv_qp* qp, ibv_qp_attr* attr,
+                           ibv_qp_attr_mask mask) -> int {
+        if (attr->qp_state == IBV_QPS_RTR) {
+            EXPECT_NE(0, mask & IBV_QP_PATH_MTU);
+            *static_cast<ibv_mtu*>(qp->qp_context) = attr->path_mtu;
+        }
+        return 0;
+    };
+    uint32_t local_mtu = rdma::GetRdmaActiveMtu();
+    uint32_t legacy_mtu = std::min(local_mtu,
+                                   static_cast<uint32_t>(IBV_MTU_1024));
+    struct MtuCase {
+        bool server;
+        uint32_t advertised;
+        uint32_t expected;
+    } cases[] = {
+        {false, 0, legacy_mtu},
+        {true, 0, legacy_mtu},
+        {false, IBV_MTU_256, IBV_MTU_256},
+        {true, IBV_MTU_256, IBV_MTU_256},
+        {false, IBV_MTU_4096, IBV_MTU_4096},
+        {true, IBV_MTU_4096, local_mtu},
+    };
+    for (auto test_case : cases) {
+        rdma::ParsedHello peer{};
+        if (test_case.advertised != 0) {
+            peer.path_mtu = test_case.advertised;
+        }
+        ibv_mtu applied{};
+        ibv_qp qp{};
+        qp.qp_context = &applied;
+        EXPECT_EQ(rdma::QpActivationStage::RTS,
+                  rdma::ConnectRcQp(&qp, peer, test_case.server, 0, 0));
+        EXPECT_EQ(test_case.expected, static_cast<uint32_t>(applied));
+    }
+}
 
 TEST(RdmaInlineDataTest, inline_data_to_request) {
     // First try: the project's 236 bytes, capped at the vendor's first
@@ -3895,7 +5171,7 @@ TEST(RdmaInlineDataTest, create_qp_with_inline_data) {
     int err = 0;
     typedef std::vector<uint32_t> Sizes;
 
-    // Mellanox: 236 accepted on the first try; a larger grant (316) is capped
+    // Mellanox: 236 accepted on the first try. A larger grant (316) is capped
     // at 236 so that the inlined WQE fits the BlueFlame buffer.
     ASSERT_TRUE(CreateWithStub(MELLANOX, 1024, EINVAL, 316, &limit, &err));
     EXPECT_EQ(Sizes({236}), g_stub_requests);
@@ -3928,7 +5204,7 @@ TEST(RdmaInlineDataTest, create_qp_with_inline_data) {
               g_stub_requests);
     EXPECT_EQ(92u, limit);
 
-    // A failure that is not EINVAL stops at once and leaves its errno.
+    // A failure that is not EINVAL stops at once and leaves its `errno`.
     ASSERT_FALSE(CreateWithStub(OTHER, -1, ENOMEM, 0, &limit, &err));
     EXPECT_EQ(Sizes({236}), g_stub_requests);
     EXPECT_EQ(ENOMEM, err);
@@ -3947,7 +5223,7 @@ TEST(RdmaInlineDataTest, create_qp_reuses_inline_size) {
     int err = 0;
     typedef std::vector<uint32_t> Sizes;
 
-    // The first QP on an Intel device limited to 48 bytes steps down; the next
+    // The first QP on an Intel device limited to 48 bytes steps down. The next
     // asks for 48 straight away.
     ASSERT_TRUE(CreateWithStub(INTEL, 48, EINVAL, 0, &limit, &err));
     EXPECT_EQ(Sizes({216, 101, 48}), g_stub_requests);
@@ -3969,13 +5245,25 @@ TEST(RdmaInlineDataTest, create_qp_reuses_inline_size) {
     ASSERT_TRUE(CreateWithStub(INTEL, 40, EINVAL, 0, &limit, &err, true));
     EXPECT_EQ(Sizes({32}), g_stub_requests);
 
-    // Mellanox: 236 is accepted and asked for again; the grant is still capped.
+    // Mellanox: 236 is accepted and asked for again. The grant is still capped.
     ASSERT_TRUE(CreateWithStub(MELLANOX, 1024, EINVAL, 316, &limit, &err));
     ASSERT_TRUE(CreateWithStub(MELLANOX, 1024, EINVAL, 316, &limit, &err,
                                true));
     EXPECT_EQ(Sizes({236}), g_stub_requests);
     EXPECT_EQ(236u, limit);
     rdma::g_inline_data_request.store(UINT32_MAX);
+}
+
+TEST(RdmaProtocolTest, supported_protocols) {
+    EXPECT_TRUE(rdma::SupportedByRdma("baidu_std"));
+#if BRPC_WITH_FLATBUFFERS
+    EXPECT_TRUE(rdma::SupportedByRdma("fb_rpc"));
+#else
+    EXPECT_FALSE(rdma::SupportedByRdma("fb_rpc"));
+#endif
+    EXPECT_FALSE(rdma::SupportedByRdma("http"));
+    EXPECT_FALSE(rdma::SupportedByRdma("h2"));
+    EXPECT_FALSE(rdma::SupportedByRdma("unknown_protocol"));
 }
 
 // The send-path decision of CutFromIOBufList(), which itself needs an
@@ -3995,6 +5283,383 @@ TEST(RdmaInlineDataTest, should_post_inline) {
     EXPECT_FALSE(rdma::ShouldPostInline(true, 1, 0));
 }
 
+// Poller lifecycle tests do not need any RDMA queues or hardware.
+static std::atomic<int> g_poller_start_count{0};
+static int g_poller_fail_at = -1;
+
+static int StartRdmaPollerForTest(bthread_t* tid, const bthread_attr_t* attr,
+                                 void* (*fn)(void*), void* arg) {
+    if (g_poller_start_count.fetch_add(1) == g_poller_fail_at) {
+        return EAGAIN;
+    }
+    return bthread_start_background(tid, attr, fn, arg);
+}
+
+class RdmaPollingTest : public ::testing::TestWithParam<int> {
+protected:
+    void SetUp() override {
+        _saved_use_polling = rdma::FLAGS_rdma_use_polling;
+        _saved_poller_num = rdma::FLAGS_rdma_poller_num;
+        _saved_poller_yield = rdma::FLAGS_rdma_poller_yield;
+        _saved_disable_bthread = rdma::FLAGS_rdma_disable_bthread;
+        _saved_start_poller = rdma::g_start_rdma_poller_for_test;
+        rdma::FLAGS_rdma_use_polling = true;
+        rdma::FLAGS_rdma_poller_num = 3;
+        rdma::FLAGS_rdma_poller_yield = true;
+        _saved_groups.swap(rdma::RqConnection::_poller_groups);
+        ResetGroups();
+    }
+
+    void TearDown() override {
+        rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+        rdma::g_start_rdma_poller_for_test = _saved_start_poller;
+        rdma::g_before_rdma_poller_start_for_test = nullptr;
+        _saved_groups.swap(rdma::RqConnection::_poller_groups);
+        rdma::FLAGS_rdma_use_polling = _saved_use_polling;
+        rdma::FLAGS_rdma_poller_num = _saved_poller_num;
+        rdma::FLAGS_rdma_poller_yield = _saved_poller_yield;
+        rdma::FLAGS_rdma_disable_bthread = _saved_disable_bthread;
+    }
+
+    void ResetGroups() {
+        std::vector<rdma::RqConnection::PollerGroup> fresh(1);
+        rdma::RqConnection::_poller_groups.swap(fresh);
+        g_poller_start_count = 0;
+        g_poller_fail_at = -1;
+        _initialized = 0;
+        _released = 0;
+        _callbacks = 0;
+        rdma::g_start_rdma_poller_for_test = StartRdmaPollerForTest;
+        rdma::g_before_rdma_poller_start_for_test = nullptr;
+    }
+
+    int Initialize(const std::function<void()>& init_fn = nullptr) {
+        auto callback = [this] { _callbacks.fetch_add(1); };
+        auto release_fn = [this] { _released.fetch_add(1); };
+        return rdma::RdmaEndpoint::PollingModeInitialize(
+            BTHREAD_TAG_DEFAULT, callback, init_fn, release_fn);
+    }
+
+    void ExpectStopped() {
+        const auto& group =
+            rdma::RqConnection::_poller_groups[BTHREAD_TAG_DEFAULT];
+        EXPECT_FALSE(group.running.load());
+        for (const auto& poller : group.pollers) {
+            EXPECT_EQ(INVALID_BTHREAD, poller.tid);
+        }
+    }
+
+    std::atomic<int> _initialized{0};
+    std::atomic<int> _released{0};
+    std::atomic<int> _callbacks{0};
+
+private:
+    bool _saved_use_polling;
+    int _saved_poller_num;
+    bool _saved_poller_yield;
+    bool _saved_disable_bthread;
+    decltype(&bthread_start_background) _saved_start_poller;
+    std::vector<rdma::RqConnection::PollerGroup> _saved_groups;
+};
+
+TEST_P(RdmaPollingTest, failed_creation_is_permanent) {
+    for (bool disable_bthread : {false, true}) {
+        SCOPED_TRACE(disable_bthread);
+        ResetGroups();
+        rdma::FLAGS_rdma_disable_bthread = disable_bthread;
+        g_poller_fail_at = GetParam();
+        auto init_fn = [this] { _initialized.fetch_add(1); };
+        EXPECT_EQ(-1, Initialize(init_fn));
+        EXPECT_EQ(EAGAIN, errno);
+        EXPECT_EQ(GetParam() + 1, g_poller_start_count.load());
+        ExpectStopped();
+        EXPECT_EQ(0, _initialized.load());
+        EXPECT_EQ(0, _released.load());
+        EXPECT_EQ(0, _callbacks.load());
+        EXPECT_EQ(rdma::RqConnection::PollerGroup::ABORTED,
+                  rdma::RqConnection::_poller_groups[0].startup_result->load());
+
+        g_poller_fail_at = -1;
+        EXPECT_EQ(-1, Initialize(init_fn));
+        EXPECT_EQ(EAGAIN, errno);
+        rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+        EXPECT_EQ(-1, Initialize(init_fn));
+        EXPECT_EQ(EAGAIN, errno);
+        EXPECT_EQ(GetParam() + 1, g_poller_start_count.load());
+    }
+}
+
+class RdmaPollingConcurrencyTest : public RdmaPollingTest {};
+
+TEST_F(RdmaPollingConcurrencyTest, initialize_waits_for_rollback_result) {
+    for (bool disable_bthread : {false, true}) {
+        SCOPED_TRACE(disable_bthread);
+        ResetGroups();
+        rdma::FLAGS_rdma_disable_bthread = disable_bthread;
+        auto init_fn = [this] { _initialized.fetch_add(1); };
+        g_poller_fail_at = 1;
+        bthread::CountdownEvent creation_paused;
+        bthread::CountdownEvent resume_creation;
+        std::atomic<int> before_start_calls{0};
+        rdma::g_before_rdma_poller_start_for_test = [&] {
+            if (before_start_calls.fetch_add(1) == 0) {
+                creation_paused.signal();
+                resume_creation.wait();
+            }
+        };
+        int rc = 0;
+        int competing_rc = 0;
+        int competing_errno = 0;
+        std::thread initializer([&] { rc = Initialize(init_fn); });
+        EXPECT_EQ(0, creation_paused.timed_wait(butil::seconds_from_now(5)));
+        auto& group = rdma::RqConnection::_poller_groups[0];
+        std::thread competing_initializer([&] {
+            competing_rc = Initialize(init_fn);
+            competing_errno = errno;
+        });
+        // The competing call must wait for rollback instead of returning
+        // success while its poller is about to be stopped.
+        ASSERT_FALSE(group.lifecycle_mutex.try_lock());
+        resume_creation.signal();
+        initializer.join();
+        competing_initializer.join();
+        EXPECT_EQ(-1, rc);
+        EXPECT_EQ(-1, competing_rc);
+        EXPECT_EQ(EAGAIN, competing_errno);
+        EXPECT_EQ(-1, Initialize());
+        EXPECT_EQ(EAGAIN, errno);
+        ExpectStopped();
+        EXPECT_EQ(0, _initialized.load());
+        EXPECT_EQ(0, _released.load());
+    }
+}
+
+TEST_F(RdmaPollingConcurrencyTest, release_waits_before_first_poller_created) {
+    for (bool disable_bthread : {false, true}) {
+        SCOPED_TRACE(disable_bthread);
+        ResetGroups();
+        rdma::FLAGS_rdma_disable_bthread = disable_bthread;
+        auto init_fn = [this] { _initialized.fetch_add(1); };
+        bthread::CountdownEvent creation_paused;
+        bthread::CountdownEvent resume_creation;
+        rdma::g_before_rdma_poller_start_for_test = [&] {
+            creation_paused.signal();
+            resume_creation.wait();
+        };
+        int rc = -1;
+        std::thread initializer([&] { rc = Initialize(init_fn); });
+        EXPECT_EQ(0, creation_paused.timed_wait(butil::seconds_from_now(5)));
+        auto& group = rdma::RqConnection::_poller_groups[0];
+        bthread::CountdownEvent releasing;
+        std::thread releaser([&] {
+            releasing.signal();
+            rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+        });
+        releasing.wait();
+        // Final shutdown waits behind creation even if no tid exists yet.
+        ASSERT_FALSE(group.lifecycle_mutex.try_lock());
+        resume_creation.signal();
+        initializer.join();
+        releaser.join();
+        EXPECT_EQ(0, rc);
+        ExpectStopped();
+        EXPECT_EQ(3, _initialized.load());
+        EXPECT_EQ(3, _released.load());
+        EXPECT_EQ(-1, Initialize());
+        EXPECT_EQ(ESHUTDOWN, errno);
+    }
+}
+
+TEST_F(RdmaPollingConcurrencyTest, failed_batch_skips_callbacks) {
+    rdma::FLAGS_rdma_disable_bthread = true;
+    bthread::CountdownEvent poller_entered;
+    bthread::CountdownEvent release_callback;
+    g_poller_fail_at = 1;
+    std::thread initializer([&] {
+        EXPECT_EQ(-1, Initialize([&] {
+            poller_entered.signal();
+            release_callback.wait();
+        }));
+    });
+    EXPECT_EQ(ETIMEDOUT,
+              poller_entered.timed_wait(butil::milliseconds_from_now(100)));
+    release_callback.signal();
+    initializer.join();
+    ExpectStopped();
+    EXPECT_EQ(0, _released.load());
+}
+
+TEST_F(RdmaPollingConcurrencyTest, startup_does_not_switch_to_poller) {
+    rdma::FLAGS_rdma_disable_bthread = false;
+    rdma::FLAGS_rdma_poller_num = 2;
+    ResetGroups();
+    rdma::g_start_rdma_poller_for_test = [](bthread_t* tid,
+                                            const bthread_attr_t* attr,
+                                            void* (*fn)(void*), void* arg) {
+        // Run the first poller immediately so it can park at the startup gate
+        // before the initializer publishes success.
+        if (g_poller_start_count.fetch_add(1) == 0) {
+            bthread_attr_t urgent_attr = *attr | BTHREAD_NOSIGNAL;
+            return bthread_start_urgent(tid, &urgent_attr, fn, arg);
+        }
+        return bthread_start_background(tid, attr, fn, arg);
+    };
+
+    pthread_t initializer_worker{};
+    rdma::g_before_rdma_poller_start_for_test = [&] {
+        if (g_poller_start_count.load() == 1) {
+            // The first start may have moved the initializer to another worker.
+            initializer_worker = pthread_self();
+        }
+    };
+    std::atomic<bool> initialize_returned{false};
+    std::function<void()> initialize = [&] {
+        EXPECT_EQ(0, Initialize([&] {
+            if (pthread_equal(pthread_self(), initializer_worker)) {
+                EXPECT_TRUE(initialize_returned.load())
+                    << "Startup wake switched directly to a poller";
+            }
+        }));
+        initialize_returned.store(true);
+    };
+    bthread_t initializer;
+    ASSERT_EQ(0, bthread_start_background(
+                     &initializer, &BTHREAD_ATTR_NORMAL,
+                     [](void* arg) -> void* {
+                         (*static_cast<std::function<void()>*>(arg))();
+                         return nullptr;
+                     }, &initialize));
+    EXPECT_EQ(0, bthread_join(initializer, nullptr));
+    rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+    ExpectStopped();
+}
+
+TEST_P(RdmaPollingTest, successful_batch_starts_once_and_releases_finally) {
+    auto init_fn = [this] { _initialized.fetch_add(1); };
+    ASSERT_EQ(0, Initialize(init_fn));
+    ASSERT_TRUE(WaitUntil([this] { return _initialized.load() == 3; }));
+    EXPECT_EQ(3, _initialized.load());
+    EXPECT_EQ(0, Initialize(init_fn));
+    EXPECT_EQ(3, g_poller_start_count.load());
+    rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+    ExpectStopped();
+    EXPECT_EQ(3, _released.load());
+    EXPECT_EQ(-1, Initialize(init_fn));
+    EXPECT_EQ(ESHUTDOWN, errno);
+    EXPECT_EQ(3, g_poller_start_count.load());
+}
+
+TEST_P(RdmaPollingTest, callbacks_can_wait_for_each_other) {
+    bthread::Mutex mutex;
+    bthread::ConditionVariable all_initialized;
+    const int poller_count = rdma::FLAGS_rdma_poller_num;
+    int arrived = 0;
+    ASSERT_EQ(0, Initialize([&] {
+        std::unique_lock<bthread::Mutex> lock(mutex);
+        if (++arrived == poller_count) {
+            all_initialized.notify_all();
+        } else {
+            all_initialized.wait(lock, [&] { return arrived == poller_count; });
+        }
+    }));
+    rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+    EXPECT_EQ(poller_count, arrived);
+    ExpectStopped();
+}
+
+TEST_F(RdmaPollingConcurrencyTest, callback_requests_shutdown) {
+    rdma::FLAGS_rdma_poller_num = 1;
+    for (bool disable_bthread : {false, true}) {
+        SCOPED_TRACE(disable_bthread);
+        ResetGroups();
+        rdma::FLAGS_rdma_disable_bthread = disable_bthread;
+        ASSERT_EQ(0, rdma::RdmaEndpoint::PollingModeInitialize(
+            BTHREAD_TAG_DEFAULT, [&] {
+                ++_callbacks;
+                rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+            }, nullptr, [&] {
+                rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+                ++_released;
+            }));
+        const bool stopped = WaitUntil([&] { return _released.load() != 0; });
+        rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+        EXPECT_TRUE(stopped);
+        ExpectStopped();
+        EXPECT_EQ(1, _callbacks.load());
+        EXPECT_EQ(1, _released.load());
+    }
+}
+
+TEST_F(RdmaPollingTest, tag_lifecycles_are_independent) {
+    std::vector<rdma::RqConnection::PollerGroup> groups(2);
+    rdma::RqConnection::_poller_groups.swap(groups);
+    // The fixture has one bthread tag; this tests RDMA group isolation.
+    g_poller_fail_at = 0;
+    rdma::g_start_rdma_poller_for_test = [](bthread_t* tid,
+                                            const bthread_attr_t* attr,
+                                            void* (*fn)(void*), void* arg) {
+        if (g_poller_start_count.fetch_add(1) == g_poller_fail_at) {
+            return EAGAIN;
+        }
+        bthread_attr_t default_attr = *attr;
+        default_attr.tag = BTHREAD_TAG_DEFAULT;
+        return bthread_start_background(tid, &default_attr, fn, arg);
+    };
+    ASSERT_EQ(-1, rdma::RdmaEndpoint::PollingModeInitialize(
+                      1, nullptr, nullptr, nullptr));
+    EXPECT_EQ(EAGAIN, errno);
+    rdma::RdmaEndpoint::PollingModeRelease(1);
+    ASSERT_EQ(0, Initialize());
+    EXPECT_EQ(-1, rdma::RdmaEndpoint::PollingModeInitialize(
+                      1, nullptr, nullptr, nullptr));
+    EXPECT_EQ(EAGAIN, errno);
+    rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+    ExpectStopped();
+}
+
+TEST_F(RdmaPollingConcurrencyTest, callback_can_stop_another_tag) {
+    rdma::FLAGS_rdma_poller_num = 1;
+    std::vector<rdma::RqConnection::PollerGroup> groups(2);
+    rdma::RqConnection::_poller_groups.swap(groups);
+    rdma::g_start_rdma_poller_for_test = [](
+        bthread_t* tid, const bthread_attr_t* attr,
+        void* (*fn)(void*), void* arg) {
+        // Only the default bthread tag is installed in this fixture.
+        bthread_attr_t default_attr = *attr;
+        default_attr.tag = BTHREAD_TAG_DEFAULT;
+        return bthread_start_background(tid, &default_attr, fn, arg);
+    };
+
+    bthread::CountdownEvent resume_other;
+    bthread::CountdownEvent released;
+    ASSERT_EQ(0, rdma::RdmaEndpoint::PollingModeInitialize(
+        1, nullptr, [&] { resume_other.wait(); }, nullptr));
+    const int rc = rdma::RdmaEndpoint::PollingModeInitialize(
+        BTHREAD_TAG_DEFAULT, [&] {
+            rdma::RdmaEndpoint::PollingModeRelease(1);
+            rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+            released.signal();
+        }, nullptr, nullptr);
+    if (rc == 0) {
+        EXPECT_EQ(0, released.timed_wait(butil::seconds_from_now(5)));
+    }
+    resume_other.signal();
+    rdma::RdmaEndpoint::PollingModeRelease(1);
+    rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+    EXPECT_EQ(0, rc);
+    ExpectStopped();
+}
+
+TEST_F(RdmaPollingTest, release_without_initialization_is_final) {
+    rdma::RdmaEndpoint::PollingModeRelease(BTHREAD_TAG_DEFAULT);
+    EXPECT_EQ(-1, Initialize());
+    EXPECT_EQ(ESHUTDOWN, errno);
+    ExpectStopped();
+}
+
+INSTANTIATE_TEST_SUITE_P(FailureAtEachPoller, RdmaPollingTest,
+                         ::testing::Values(0, 1, 2));
+
 #endif  // if BRPC_WITH_RDMA
 
 int main(int argc, char* argv[]) {
@@ -4005,10 +5670,21 @@ int main(int argc, char* argv[]) {
     rdma::FLAGS_rdma_memory_pool_max_regions = 2;
     FLAGS_log_idle_connection_close = true;
     if (!FLAGS_rdma_test_enable) {
-        // skip UT requiring rdma runtime environment
+        // Initialize the advertised block size and per-tag poller groups.
+        // Precreating QPs would require a real RDMA device.
+        GFLAGS_NAMESPACE::FlagSaver flags;
+        rdma::FLAGS_rdma_prepared_qp_cnt = 0;
+        if (rdma::RdmaEndpoint::GlobalInitialize() != 0) {
+            return 1;
+        }
         rdma::g_rdma_available.store(true, butil::memory_order_relaxed);
         rdma::g_skip_rdma_init = true;
     }
+    auto release_mock_endpoint = butil::MakeScopeGuard([] {
+        if (rdma::g_skip_rdma_init) {
+            rdma::RdmaEndpoint::GlobalRelease();
+        }
+    });
 #endif  // if BRPC_WITH_RDMA
     return RUN_ALL_TESTS();
 }

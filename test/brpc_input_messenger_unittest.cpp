@@ -28,8 +28,10 @@
 #include "butil/macros.h"
 #include "butil/fd_utility.h"
 #include "butil/fd_guard.h"
+#include "butil/memory/scope_guard.h"
 #include "butil/unix_socket.h"
 #include "brpc/acceptor.h"
+#include "brpc/global.h"
 #include "brpc/policy/hulu_pbrpc_protocol.h"
 
 void EmptyProcessHuluRequest(brpc::InputMessageBase* msg_base) {
@@ -61,6 +63,47 @@ protected:
     virtual void TearDown() {
     };
 };
+
+TEST_F(MessengerTest, non_protocol_handlers_respect_capacity) {
+    brpc::InputMessenger messenger(1);
+    brpc::InputMessageHandler handler;
+    handler.parse = brpc::policy::ParseHuluMessage;
+    handler.process = EmptyProcessHuluRequest;
+    handler.verify = nullptr;
+    handler.arg = nullptr;
+    handler.name = "dummy_hulu";
+    ASSERT_EQ(0, messenger.AddNonProtocolHandler(handler));
+    ASSERT_EQ(-1, messenger.AddNonProtocolHandler(handler));
+}
+
+TEST_F(MessengerTest, probes_rdma_before_http_on_new_connections) {
+    brpc::GlobalInitializeOrDie();
+    brpc::InputMessenger messenger;
+    for (brpc::ProtocolType type : {brpc::PROTOCOL_HTTP,
+                                    brpc::PROTOCOL_RDMA_HANDSHAKE}) {
+        const brpc::Protocol* protocol = brpc::FindProtocol(type);
+        ASSERT_NE(nullptr, protocol);
+        ASSERT_EQ(0, messenger.AddHandler({protocol->parse, protocol->process_request,
+                                           nullptr, nullptr, protocol->name}));
+    }
+    brpc::SocketId id;
+    ASSERT_EQ(0, messenger.Create(brpc::SocketOptions(), &id));
+    BRPC_SCOPE_EXIT { brpc::Socket::SetFailed(id); };
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    brpc::InputMessengerProcessor& input = socket->fd_input_processor();
+    brpc::InputMessageClosure last_msg;
+
+    // "R" can start an RDMA hello or the HTTP method REPORT.
+    input.read_buf().append("R", 1);
+    ASSERT_EQ(0, input.ProcessNewMessage(1, false, 0, 0, last_msg));
+    EXPECT_EQ(brpc::PROTOCOL_RDMA_HANDSHAKE, socket->preferred_index());
+
+    // Once the prefix rules out RDMA, HTTP can continue parsing.
+    input.read_buf().append("EPORT /", 7);
+    ASSERT_EQ(0, input.ProcessNewMessage(7, false, 0, 0, last_msg));
+    EXPECT_EQ(brpc::PROTOCOL_HTTP, socket->preferred_index());
+}
 
 #define USE_UNIX_DOMAIN_SOCKET 1
 
