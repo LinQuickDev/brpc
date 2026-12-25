@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <atomic>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <gtest/gtest.h>
 #include <gflags/gflags.h>
 
@@ -25,6 +27,7 @@
 #include "butil/sys_byteorder.h"
 #include "urma_api.h"
 #include "brpc/urma/urma_handshake.h"
+#include "brpc/urma/urma_bulk.h"
 #include "brpc/urma/urma_handshake.pb.h"
 #include "brpc/urma/urma_helper.h"
 #include "urma_types.h"
@@ -44,6 +47,29 @@ extern butil::atomic<bool> g_urma_available;
 // ---------------------------------------------------------------------------
 // v2 binary HelloMessage: serialize + deserialize round-trips.
 // ---------------------------------------------------------------------------
+TEST(UrmaHandshakeTest, bulk_flags_roundtrip_and_missing_flags) {
+    using namespace urma::bulk_wire;
+    const uint32_t flags = PUSH_SEND_TX | PUSH_LAST_IMM_RX | 0x80000000u;
+    urma::ParsedHello hello;
+    hello.bulk_version = BULK_VERSION;
+    hello.bulk_flags = flags;
+    hello.bulk_max_inflight = MAX_INFLIGHT;
+    hello.bulk_max_msg = 1u << 20;
+    uint8_t bytes[urma::v2_wire::BULK_EXT_LEN];
+    urma::v2_wire::SerializeBulkExt(hello, bytes);
+    urma::ParsedHello parsed;
+    ASSERT_TRUE(urma::v2_wire::DeserializeBulkExt(bytes, &parsed));
+    EXPECT_EQ(flags, parsed.bulk_flags);
+    urma::UrmaHello msg;
+    EXPECT_EQ(0u, msg.bulk_flags());
+    msg.set_bulk_flags(flags);
+    std::string data;
+    ASSERT_TRUE(msg.SerializePartialToString(&data));
+    urma::UrmaHello decoded;
+    ASSERT_TRUE(decoded.ParsePartialFromString(data));
+    EXPECT_EQ(flags, decoded.bulk_flags());
+}
+
 TEST(UrmaHandshakeTest, v2_serialize_deserialize_roundtrip) {
     urma::v2_wire::HelloMessage m;
     m.msg_len = urma::v2_wire::HELLO_PACKET_LEN;
@@ -591,6 +617,133 @@ TEST_F(UrmaMockTest,
     urma_delete_jfce(sender_jfce);
     urma_delete_context(ctx);
     urma_free_device_list(devices);
+}
+
+// Loop back through one completion queue so both sides of each operation
+// are observable in order. This tests the synchronous mock, not NIC ordering.
+TEST_F(UrmaMockTest, concurrent_send_and_write_imm_preserve_receive_order) {
+    int count = 0;
+    urma_device_t** devices = urma_get_device_list(&count);
+    ASSERT_NE(nullptr, devices);
+    ASSERT_GT(count, 0);
+    urma_context_t* ctx = urma_create_context(devices[0], 0);
+    urma_free_device_list(devices);
+    ASSERT_NE(nullptr, ctx);
+
+    urma_jfc_cfg_t cq_cfg{};
+    cq_cfg.depth = 8;
+    urma_jfc_t* cq = urma_create_jfc(ctx, &cq_cfg);
+    ASSERT_NE(nullptr, cq);
+    urma_jfr_cfg_t rq_cfg{};
+    rq_cfg.depth = 4;
+    rq_cfg.max_sge = 1;
+    rq_cfg.trans_mode = URMA_TM_RM;
+    rq_cfg.jfc = cq;
+    urma_jfr_t* rq = urma_create_jfr(ctx, &rq_cfg);
+    ASSERT_NE(nullptr, rq);
+    urma_jetty_cfg_t cfg{};
+    cfg.flag.bs.share_jfr = 1;
+    cfg.jfs_cfg.depth = 4;
+    cfg.jfs_cfg.max_sge = 1;
+    cfg.jfs_cfg.trans_mode = URMA_TM_RM;
+    cfg.jfs_cfg.jfc = cq;
+    cfg.shared.jfr = rq;
+    cfg.shared.jfc = cq;
+    urma_jetty_t* jetty = urma_create_jetty(ctx, &cfg);
+    ASSERT_NE(nullptr, jetty);
+    urma_rjetty_t remote{};
+    remote.jetty_id = jetty->jetty_id;
+    remote.trans_mode = URMA_TM_RM;
+    remote.type = URMA_JETTY;
+    remote.tp_type = URMA_CTP;
+    urma_token_t token{};
+    urma_target_jetty_t* target = urma_import_jetty(ctx, &remote, &token);
+    ASSERT_NE(nullptr, target);
+
+    uint32_t received[2] = {};
+    uint32_t written = 0;
+    uint32_t payload[2] = {123, 456};
+    urma_sge_t src[2]{};
+    urma_sge_t dst[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        src[i].addr = reinterpret_cast<uint64_t>(&payload[i]);
+        src[i].len = sizeof(payload[i]);
+        dst[i].addr = reinterpret_cast<uint64_t>(&received[i]);
+        dst[i].len = sizeof(received[i]);
+        urma_jfr_wr_t recv{{&dst[i], 1}, i, nullptr};
+        urma_jfr_wr_t* bad = nullptr;
+        ASSERT_EQ(URMA_SUCCESS, urma_post_jfr_wr(rq, &recv, &bad));
+    }
+
+    urma_jfs_wr_t send{};
+    send.opcode = URMA_OPC_SEND_IMM;
+    send.flag.bs.complete_enable = 1;
+    send.tjetty = target;
+    send.user_ctx = 10;
+    send.send.src = {&src[0], 1};
+    send.send.imm_data = send.user_ctx;
+    urma_sge_t landing{reinterpret_cast<uint64_t>(&written), sizeof(written),
+                       nullptr, nullptr};
+    urma_jfs_wr_t write{};
+    write.opcode = URMA_OPC_WRITE_IMM;
+    write.flag.bs.complete_enable = 1;
+    write.tjetty = target;
+    write.user_ctx = 11;
+    write.rw.src = {&src[1], 1};
+    write.rw.dst = {&landing, 1};
+    write.rw.notify_data = write.user_ctx;
+
+    std::atomic<bool> start{false};
+    auto post = [&](urma_jfs_wr_t* wr) {
+        while (!start.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        urma_jfs_wr_t* bad = nullptr;
+        EXPECT_EQ(URMA_SUCCESS, urma_post_jetty_send_wr(jetty, wr, &bad));
+    };
+    std::thread sender(post, &send);
+    start.store(true, std::memory_order_release);
+    post(&write);
+    sender.join();
+
+    urma_cr_t cr[4]{};
+    ASSERT_EQ(4, urma_poll_jfc(cq, 4, cr));
+    unsigned next_recv = 0;
+    bool delivered[2] = {};
+    bool completed[2] = {};
+    for (const auto& entry : cr) {
+        EXPECT_EQ(URMA_CR_SUCCESS, entry.status);
+        if (entry.flag.bs.s_r) {
+            ASSERT_LT(next_recv, 2u);
+            EXPECT_EQ(next_recv, entry.user_ctx);
+            if (entry.opcode == URMA_CR_OPC_SEND_WITH_IMM) {
+                EXPECT_EQ(send.user_ctx, entry.imm_data);
+                EXPECT_EQ(payload[0], received[next_recv]);
+                delivered[0] = true;
+            } else {
+                EXPECT_EQ(URMA_CR_OPC_WRITE_WITH_IMM, entry.opcode);
+                EXPECT_EQ(write.user_ctx, entry.imm_data);
+                EXPECT_EQ(0u, received[next_recv]);
+                EXPECT_EQ(payload[1], written);
+                delivered[1] = true;
+            }
+            ++next_recv;
+        } else {
+            const unsigned i = entry.user_ctx == send.user_ctx ? 0 : 1;
+            EXPECT_EQ(i == 0 ? send.user_ctx : write.user_ctx, entry.user_ctx);
+            EXPECT_TRUE(delivered[i]) << "Premature local completion";
+            EXPECT_FALSE(completed[i]);
+            completed[i] = true;
+        }
+    }
+    EXPECT_EQ(2u, next_recv);
+    EXPECT_TRUE(completed[0] && completed[1]);
+
+    urma_unimport_jetty(target);
+    urma_delete_jetty(jetty);
+    urma_delete_jfr(rq);
+    urma_delete_jfc(cq);
+    urma_delete_context(ctx);
 }
 
 #else  // BRPC_WITH_URMA

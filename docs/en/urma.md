@@ -155,6 +155,10 @@ directly from IOBuf block refs without per-message registration (mirroring the
 RDMA `block_pool` design). User-registered memory is supported via
 `urma::RegisterMemoryForUrma` / `DeregisterMemoryForUrma`.
 
+## One-sided transfers for large messages
+
+Set `--urma_bulk_enable=true` on both endpoints before initialization to negotiate one-sided READs. The feature is off by default. The default threshold is 32 KiB and the registered arena adds 1 GiB per process when enabled. Use `--urma_bulk_arena_mb` to size it. Peers without bulk support continue to use SEND/RECV. Check `bulk=1` on the connection and an increase in `urma_bulk_tx_pull_count` during a controlled transfer. Only the synchronous mock grants PUSH slots pending verification of remote write completion after disconnect. See the [protocol and memory notes in Chinese](../cn/urma_bulk.md).
+
 ## Configuration
 
 All flags use the `urma_` prefix (mirroring RDMA's `rdma_` prefix):

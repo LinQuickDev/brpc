@@ -144,6 +144,10 @@ block 都由注册 segment 支撑，发送路径可直接从 IOBuf block refs �
 `urma_sge_t`，无需逐消息注册（与 RDMA `block_pool` 设计一致）。用户注册
 内存通过 `urma::RegisterMemoryForUrma` / `DeregisterMemoryForUrma` 支持。
 
+## 单边大包传输
+
+双方显式开启 `--urma_bulk_enable=true` 后，可协商用 READ 拉取大消息。默认关闭，默认阈值为 32 KiB。当前仅 mock 授予 PUSH 槽位。内存开销、验证方法和限制见[单边大包传输](urma_bulk.md)。
+
 ## 配置
 
 所有 flag 使用 `urma_` 前缀（对标 RDMA 的 `rdma_` 前缀）：

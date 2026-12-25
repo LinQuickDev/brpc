@@ -29,6 +29,10 @@
 // - Completion path: posted recv WRs remain pending until a SEND targets the
 //   corresponding mock jetty. Payload and immediate data are copied into the
 //   remote recv WR and both local-send and remote-recv completions are queued.
+// - One-sided path: both peers live in this process, so READ/WRITE copy
+//   between the given addresses directly before the local completion is
+//   queued. WRITE_IMM also consumes a recv WR of the target jetty and queues
+//   a URMA_CR_OPC_WRITE_WITH_IMM completion carrying the notify data.
 // - Device-name contract: device->name == "mock_urma_device" so tests can
 //   match it with --urma_device=mock_urma_device.
 
@@ -36,6 +40,7 @@
 
 #include "urma_api.h"
 
+#include "bvar/bvar.h"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -49,6 +54,9 @@
 #include <vector>
 
 namespace {
+
+bvar::Adder<int64_t> g_mock_writes("urma_mock_write_count");
+bvar::Adder<int64_t> g_mock_write_imms("urma_mock_write_imm_count");
 
 struct JfcState {
     std::mutex mutex;
@@ -74,10 +82,46 @@ std::map<urma_jfr_t *, int> jfr_map;
 std::map<urma_jfr_t *, urma_jfc_t *> jfr_jfc_map;
 std::map<urma_jfr_t *, std::deque<PendingRecv>> jfr_recv_map;
 std::map<urma_target_seg_t *, int> seg_map;
-std::map<urma_jetty_t *, int> jetty_map;
+enum class JettyRole { UNKNOWN, CLIENT, SERVER };
+std::map<urma_jetty_t *, JettyRole> jetty_map;
+bvar::Adder<int64_t> g_client_writes("urma_mock_client_write_count");
+bvar::Adder<int64_t> g_server_writes("urma_mock_server_write_count");
+
+void SetJettyRole(urma_jetty_t* jetty, bool client) {
+    std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
+    auto it = jetty_map.find(jetty);
+    if (it != jetty_map.end()) {
+        it->second = client ? JettyRole::CLIENT : JettyRole::SERVER;
+    }
+}
 std::map<uint32_t, urma_jetty_t *> jetty_id_map;
 std::map<urma_target_jetty_t *, int> target_jetty_map;
 std::atomic<uint32_t> next_jetty_id{1};
+
+// Caller holds g_rw_mutex until the matching receive completion is queued.
+// SEND and WRITE_IMM consume the same FIFO, including on a shared JFR.
+JfcState* TakeRecvLocked(urma_target_jetty_t* target, PendingRecv* recv,
+                         urma_jfc_t** jfc) {
+    auto remote = jetty_id_map.find(target->id.id);
+    if (remote == jetty_id_map.end()) {
+        return nullptr;
+    }
+    auto* jfr = remote->second->jetty_cfg.shared.jfr;
+    auto queue = jfr_recv_map.find(jfr);
+    auto route = jfr_jfc_map.find(jfr);
+    if (queue == jfr_recv_map.end() || queue->second.empty() ||
+        route == jfr_jfc_map.end()) {
+        return nullptr;
+    }
+    auto state = jfc_state_map.find(route->second);
+    if (state == jfc_state_map.end()) {
+        return nullptr;
+    }
+    *jfc = route->second;
+    *recv = queue->second.front();
+    queue->second.pop_front();
+    return state->second;
+}
 
 void PushCompletion(urma_jfc_t* jfc, JfcState* state,
                     const urma_cr_t& completion) {
@@ -116,9 +160,16 @@ urma_eid_info_t mock_eid_info = {
 
 }  // namespace
 
+namespace brpc {
+namespace urma {
+void RegisterSynchronousMock(void (*observer)(urma_jetty_t*, bool));
+}  // namespace urma
+}  // namespace brpc
+
 extern "C" {
 
 urma_status_t urma_init(urma_init_attr_t *init_attr) {
+    brpc::urma::RegisterSynchronousMock(SetJettyRole);
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
     if (initialized) {
         return URMA_EEXIST;
@@ -462,7 +513,7 @@ urma_jetty_t *urma_create_jetty(urma_context_t *ctx, urma_jetty_cfg_t *cfg) {
     jetty->jetty_id.id = next_jetty_id.fetch_add(1);
     jetty->jetty_cfg = *cfg;
     jetty->remote_jetty = nullptr;
-    jetty_map[jetty] = 1;
+    jetty_map[jetty] = JettyRole::UNKNOWN;
     jetty_id_map[jetty->jetty_id.id] = jetty;
     return jetty;
 }
@@ -533,78 +584,119 @@ urma_status_t urma_modify_jetty(urma_jetty_t *jetty, urma_jetty_attr_t *attr) {
 
 urma_status_t urma_post_jetty_send_wr(urma_jetty_t *jetty, urma_jfs_wr_t *wr,
                                       urma_jfs_wr_t **bad_wr) {
-    std::shared_lock<std::shared_mutex> read_lock(g_rw_mutex);
-    auto local_it = jetty_map.find(jetty);
-    auto local_jfc_it =
-        jetty ? jfc_state_map.find(jetty->jetty_cfg.jfs_cfg.jfc)
-              : jfc_state_map.end();
-    if (!jetty || !wr || local_it == jetty_map.end() ||
-        local_jfc_it == jfc_state_map.end()) {
+    // Serialize delivery in this synchronous mock. Keep the jetty, receive
+    // buffers and both completion queues alive through the last copy and
+    // publication. Always take g_rw_mutex before a JfcState mutex.
+    std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
+    if (!wr || jetty_map.find(jetty) == jetty_map.end()) {
         if (bad_wr) {
             *bad_wr = wr;
         }
         return URMA_EINVAL;
     }
-    JfcState* local_state = local_jfc_it->second;
-    read_lock.unlock();
+    urma_jfc_t* local_jfc = jetty->jetty_cfg.jfs_cfg.jfc;
+    auto local = jfc_state_map.find(local_jfc);
+    if (local == jfc_state_map.end()) {
+        if (bad_wr) {
+            *bad_wr = wr;
+        }
+        return URMA_EINVAL;
+    }
 
     for (urma_jfs_wr_t* current = wr; current; current = current->next) {
-        if (!current->tjetty) {
+        if (target_jetty_map.find(current->tjetty) == target_jetty_map.end()) {
             if (bad_wr) {
                 *bad_wr = current;
             }
             return URMA_EINVAL;
         }
 
-        urma_cr_t send_cr{};
-        send_cr.status = URMA_CR_SUCCESS;
-        send_cr.user_ctx = current->user_ctx;
-        send_cr.flag.bs.s_r = 0;
-        if (current->flag.bs.complete_enable) {
-            PushCompletion(jetty->jetty_cfg.jfs_cfg.jfc,
-                           local_state, send_cr);
+        if (current->opcode == URMA_OPC_READ ||
+            current->opcode == URMA_OPC_WRITE ||
+            current->opcode == URMA_OPC_WRITE_IMM) {
+            if (current->opcode != URMA_OPC_READ) {
+                const JettyRole role = jetty_map.find(jetty)->second;
+                if (role == JettyRole::CLIENT) {
+                    g_client_writes << 1;
+                } else if (role == JettyRole::SERVER) {
+                    g_server_writes << 1;
+                }
+            }
+            if (current->opcode == URMA_OPC_WRITE) {
+                g_mock_writes << 1;
+            } else if (current->opcode == URMA_OPC_WRITE_IMM) {
+                g_mock_write_imms << 1;
+            }
+            const urma_sg_t& src = current->rw.src;
+            const urma_sg_t& dst = current->rw.dst;
+            if (src.num_sge == 0 || !src.sge || dst.num_sge == 0 || !dst.sge) {
+                if (bad_wr) {
+                    *bad_wr = current;
+                }
+                return URMA_EINVAL;
+            }
+            uint32_t total = 0;
+            if (current->opcode == URMA_OPC_READ) {
+                // One remote source, local destination list.
+                const char* from =
+                    reinterpret_cast<const char*>(src.sge[0].addr);
+                uint32_t left = src.sge[0].len;
+                for (uint32_t i = 0; i < dst.num_sge && left > 0; ++i) {
+                    const uint32_t n = std::min(dst.sge[i].len, left);
+                    std::memcpy(reinterpret_cast<void*>(dst.sge[i].addr),
+                                from + total, n);
+                    total += n;
+                    left -= n;
+                }
+            } else {
+                // Local source list, one remote destination.
+                char* to = reinterpret_cast<char*>(dst.sge[0].addr);
+                for (uint32_t i = 0; i < src.num_sge; ++i) {
+                    const uint32_t n =
+                        std::min(src.sge[i].len, dst.sge[0].len - total);
+                    std::memcpy(to + total,
+                                reinterpret_cast<const void*>(src.sge[i].addr),
+                                n);
+                    total += n;
+                }
+            }
+            if (current->opcode == URMA_OPC_WRITE_IMM) {
+                PendingRecv recv{};
+                urma_jfc_t* remote_jfc = nullptr;
+                if (auto* state = TakeRecvLocked(current->tjetty, &recv,
+                                                 &remote_jfc)) {
+                    urma_cr_t recv_cr{};
+                    recv_cr.status = URMA_CR_SUCCESS;
+                    recv_cr.user_ctx = recv.user_ctx;
+                    recv_cr.flag.bs.s_r = 1;
+                    recv_cr.completion_len = total;
+                    recv_cr.opcode = URMA_CR_OPC_WRITE_WITH_IMM;
+                    recv_cr.imm_data = current->rw.notify_data;
+                    PushCompletion(remote_jfc, state, recv_cr);
+                }
+            }
+            if (current->flag.bs.complete_enable) {
+                urma_cr_t local_cr{};
+                local_cr.status = URMA_CR_SUCCESS;
+                local_cr.user_ctx = current->user_ctx;
+                local_cr.completion_len = total;
+                PushCompletion(local_jfc, local->second, local_cr);
+            }
+            continue;
         }
 
         PendingRecv recv{};
         urma_jfc_t* remote_jfc = nullptr;
-        {
-            std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
-            auto remote_it = jetty_id_map.find(current->tjetty->id.id);
-            if (remote_it == jetty_id_map.end()) {
-                continue;
+        if (auto* state = TakeRecvLocked(current->tjetty, &recv, &remote_jfc)) {
+            uint32_t copied = 0;
+            for (uint32_t i = 0;
+                 i < current->send.src.num_sge && copied < recv.len; ++i) {
+                const urma_sge_t& sge = current->send.src.sge[i];
+                const uint32_t n = std::min(sge.len, recv.len - copied);
+                std::memcpy(reinterpret_cast<void*>(recv.addr + copied),
+                            reinterpret_cast<const void*>(sge.addr), n);
+                copied += n;
             }
-            urma_jfr_t* remote_jfr =
-                remote_it->second->jetty_cfg.shared.jfr;
-            auto recv_it = jfr_recv_map.find(remote_jfr);
-            auto jfc_it = jfr_jfc_map.find(remote_jfr);
-            if (recv_it == jfr_recv_map.end() || recv_it->second.empty() ||
-                jfc_it == jfr_jfc_map.end()) {
-                continue;
-            }
-            recv = recv_it->second.front();
-            recv_it->second.pop_front();
-            remote_jfc = jfc_it->second;
-        }
-
-        uint32_t copied = 0;
-        for (uint32_t i = 0;
-             i < current->send.src.num_sge && copied < recv.len; ++i) {
-            const urma_sge_t& sge = current->send.src.sge[i];
-            const uint32_t n = std::min(sge.len, recv.len - copied);
-            std::memcpy(reinterpret_cast<void*>(recv.addr + copied),
-                        reinterpret_cast<const void*>(sge.addr), n);
-            copied += n;
-        }
-
-        JfcState* remote_state = nullptr;
-        {
-            std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
-            auto state_it = jfc_state_map.find(remote_jfc);
-            if (state_it != jfc_state_map.end()) {
-                remote_state = state_it->second;
-            }
-        }
-        if (remote_state) {
             urma_cr_t recv_cr{};
             recv_cr.status = URMA_CR_SUCCESS;
             recv_cr.user_ctx = recv.user_ctx;
@@ -615,7 +707,14 @@ urma_status_t urma_post_jetty_send_wr(urma_jetty_t *jetty, urma_jfs_wr_t *wr,
                     ? URMA_CR_OPC_SEND_WITH_IMM
                     : URMA_CR_OPC_SEND;
             recv_cr.imm_data = current->send.imm_data;
-            PushCompletion(remote_jfc, remote_state, recv_cr);
+            PushCompletion(remote_jfc, state, recv_cr);
+        }
+        // A local completion permits immediate reuse of every source SGE.
+        if (current->flag.bs.complete_enable) {
+            urma_cr_t send_cr{};
+            send_cr.status = URMA_CR_SUCCESS;
+            send_cr.user_ctx = current->user_ctx;
+            PushCompletion(local_jfc, local->second, send_cr);
         }
     }
     if (bad_wr) {
@@ -670,15 +769,13 @@ urma_status_t urma_post_jetty_recv_wr(urma_jetty_t *jetty,
 }
 
 int urma_poll_jfc(urma_jfc_t *jfc, int num_entries, urma_cr_t *cr_list) {
-    JfcState* state = nullptr;
-    {
-        std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
-        auto it = jfc_state_map.find(jfc);
-        if (it == jfc_state_map.end()) {
-            return -1;
-        }
-        state = it->second;
+    // Pin the queue against deletion until polling has finished.
+    std::shared_lock<std::shared_mutex> read_lock(g_rw_mutex);
+    auto it = jfc_state_map.find(jfc);
+    if (it == jfc_state_map.end()) {
+        return -1;
     }
+    JfcState* state = it->second;
     std::lock_guard<std::mutex> lock(state->mutex);
     int count = 0;
     while (count < num_entries && !state->completions.empty()) {

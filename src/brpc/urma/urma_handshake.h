@@ -48,6 +48,13 @@ struct ParsedHello {
     uint64_t seg_va = 0;            // segment virtual address
     uint64_t seg_len = 0;          // segment length in bytes
     uint32_t seg_token_id = 0;      // segment token id
+
+    // One-sided bulk path (see urma_bulk.h). bulk_version == 0 means the peer
+    // does not support it and the connection keeps the SEND-only data path.
+    uint32_t bulk_version = 0;
+    uint32_t bulk_flags = 0;         // bulk_wire::PushCapability, 0 for legacy peers
+    uint32_t bulk_max_inflight = 0;  // bulk messages it can track at once
+    uint64_t bulk_max_msg = 0;       // largest bulk message it can land
 };
 
 // Validate all values that influence resource import and queue/window sizing.
@@ -89,6 +96,18 @@ struct HelloMessage {
     void Serialize(void* buf) const;   // host -> network order, write to buf
     void Deserialize(const void* buf);  // network -> host order, read from buf
 };
+
+// Optional extension placed right after the fixed body and covered by
+// msg_len. Peers that predate it drain the bytes beyond HELLO_PACKET_LEN,
+// so adding it is backward compatible:
+//   [ "BLK1" 4B ][ version 4B ][ flags 4B ][ max_inflight 4B ][ max_msg 8B ]
+constexpr size_t BULK_EXT_LEN = 24;
+
+// Writes the bulk extension of @hello into @buf (BULK_EXT_LEN bytes).
+void SerializeBulkExt(const ParsedHello& hello, void* buf);
+// Parses BULK_EXT_LEN bytes into the bulk fields of @hello. Returns false
+// (leaving @hello untouched) if the extension magic does not match.
+bool DeserializeBulkExt(const void* buf, ParsedHello* hello);
 
 }  // namespace v2_wire
 

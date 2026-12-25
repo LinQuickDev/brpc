@@ -26,6 +26,10 @@
 #include "bthread/types.h"
 #include "butil/atomicops.h"
 
+namespace butil {
+class IOBuf;
+}
+
 #if BRPC_WITH_URMA
 
 #include "urma_api.h"
@@ -58,9 +62,22 @@ uint64_t RegisterMemoryForUrma(void* buf, size_t len);
 // Deregister a previously registered user buffer.
 void DeregisterMemoryForUrma(void* buf);
 
-// Return the target segment for a buffer-pool address. Passing nullptr returns
-// the segment backing the whole pool. Returns nullptr for any other address.
+// Return the target segment for an address in the registered region (IOBuf
+// block pool and bulk arena). Passing nullptr returns the segment backing the
+// whole region. Returns nullptr for any other address.
 urma_target_seg_t* GetPoolSegFor(void* buf);
+
+// True if [buf, buf + len) lies in the registered region that every peer
+// imports, i.e. the peer can READ it or the local NIC can WRITE from it.
+bool InRegisteredRegion(const void* buf, size_t len);
+
+// Allocate @size bytes of contiguous registered memory and append them to
+// @out as one block. Data placed there (e.g. a large attachment) is moved by
+// the one-sided bulk path without being copied first. Fill the returned range
+// before the IOBuf is sent. Returns nullptr if the bulk arena is disabled
+// (--urma_bulk_arena_mb=0) or has no free range of that size.
+void* AppendRegisteredBuffer(butil::IOBuf* out, size_t size);
+void* AppendSerializationBuffer(butil::IOBuf* out, size_t size, size_t reserve);
 
 // Get the global URMA context (the urma_context_t created on the selected
 // device / EID). Returns nullptr if URMA is not initialized.

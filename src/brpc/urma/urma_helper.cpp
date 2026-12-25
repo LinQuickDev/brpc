@@ -27,7 +27,6 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <functional>
 #include <new>
 #include <utility>
 #include <vector>
@@ -45,6 +44,7 @@
 #include "urma_api.h"
 #include "urma_types.h"
 #include "brpc/urma/urma_bonding.h"
+#include "brpc/urma/urma_bulk.h"
 #include "brpc/urma/urma_endpoint.h"
 
 DECLARE_int32(task_group_ntags);
@@ -128,13 +128,19 @@ static uint8_t g_jetty_priority = 6;
 // means another component owns that state.
 static bool g_owns_urma_init = false;
 
-// The single registered segment backing the buffer pool. The whole pool is
-// one urma_register_seg call, sliced into fixed-size buffers. urma_target_seg_t
-// is the per-buffer handle carried by urma_sge_t.tseg on the send/recv path.
+// The single registered segment backing the buffer pool and the bulk arena.
+// One mmap region is registered with one urma_register_seg call:
+//   [ IOBuf block pool | bulk arena ]
+// The pool is sliced into fixed-size buffers; the arena serves bulk frames.
+// urma_target_seg_t is the handle carried by urma_sge_t.tseg on the data path,
+// and the same segment is advertised to (and imported by) every peer.
 static urma_target_seg_t* g_pool_seg = nullptr;
+static void* g_region_base = nullptr;
+static size_t g_region_size = 0;
 static void* g_pool_base = nullptr;
 static size_t g_pool_size = 0;
 static size_t g_pool_buffer_size = 0;
+static BulkArena* g_arena = nullptr;
 
 // User-registered segments (RegisterMemoryForUrma). Keyed by buffer address.
 struct UserSeg {
@@ -266,18 +272,32 @@ size_t ShardFor(void* buf) {
 }
 
 size_t PreferredShard() {
-    // pthread_t is an integer on Linux and a pointer on macOS. Hash its native
-    // representation instead of assuming either form with a cast.
-    return std::hash<pthread_t>()(pthread_self()) % kShardCount;
+    // Hash the current thread id across shards. pthread_self() returns an
+    // opaque pthread_t; cast through uintptr_t to get a hashable value.
+    auto tid = static_cast<uintptr_t>(reinterpret_cast<uintptr_t>(pthread_self()));
+    return tid % kShardCount;
 }
 
 void* PoolAllocate(size_t size) {
     if (BAIDU_UNLIKELY(g_skip_urma_init)) {
         return g_mem_alloc_orig ? g_mem_alloc_orig(size) : malloc(size);
     }
-    // Only serve the configured buffer size; callers always ask for that.
+    // Only serve the configured buffer size from the pool.
     if (size > g_pool_buffer_size) {
-        // Larger than a single buffer -- fall back to the system allocator.
+        // Large blocks (e.g. contiguous serialization of a big message) come
+        // from the registered bulk arena so the bulk path can move them
+        // without copying. Fall back to the system allocator otherwise.
+        if (g_arena) {
+            // Shift the block header so the block's data starts on a
+            // LANDING_ALIGN boundary: one-sided transfers from it are then
+            // page aligned. BulkArena::Free accepts the shifted pointer.
+            const size_t shift =
+                bulk_wire::LANDING_ALIGN - sizeof(butil::IOBuf::Block);
+            void* p = g_arena->Allocate(size + shift);
+            if (p) {
+                return static_cast<char*>(p) + shift;
+            }
+        }
         return g_mem_alloc_orig ? g_mem_alloc_orig(size) : malloc(size);
     }
     auto start = PreferredShard();
@@ -312,6 +332,10 @@ void PoolDeallocate(void* buf) {
         }
         return;
     }
+    if (g_arena && g_arena->Contains(buf, 1)) {
+        g_arena->Free(buf);
+        return;
+    }
     auto* base = static_cast<char*>(g_pool_base);
     auto* p = static_cast<char*>(buf);
     if (!base || p < base || p >= base + g_pool_size ||
@@ -340,7 +364,8 @@ void PoolDeallocate(void* buf) {
     }
 }
 
-// Register the pool: mmap one large region and urma_register_seg it.
+// Register the pool: mmap one large region and urma_register_seg it. The
+// region also holds the bulk arena when --urma_bulk_arena_mb > 0.
 bool InitPool() {
     if (g_pool_buffer_size == 0 || g_pool == nullptr) {
         return false;
@@ -353,12 +378,34 @@ bool InitPool() {
     size_t page = PageSize();
     g_pool_size = AlignUp(raw, page);
 
-    g_pool_base = mmap(nullptr, g_pool_size, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (g_pool_base == MAP_FAILED) {
-        PLOG(WARNING) << "Fail to mmap URMA buffer pool";
-        g_pool_base = nullptr;
+    size_t arena_size = 0;
+    if (FLAGS_urma_bulk_enable && FLAGS_urma_bulk_arena_mb > 0) {
+        arena_size = static_cast<size_t>(FLAGS_urma_bulk_arena_mb) << 20;
+    }
+    // The arena starts on a BulkArena::ARENA_PAGE_SIZE boundary. Reserve one extra
+    // arena page so the start can be aligned whatever mmap returns.
+    const size_t arena_align = BulkArena::ARENA_PAGE_SIZE;
+    g_region_size = g_pool_size +
+                    (arena_size > 0 ? arena_size + arena_align : 0);
+    g_region_base = mmap(nullptr, g_region_size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_region_base == MAP_FAILED) {
+        PLOG(WARNING) << "Fail to mmap URMA buffer pool and bulk arena of "
+                      << g_region_size << " bytes";
+        g_region_base = nullptr;
+        g_region_size = 0;
         return false;
+    }
+    g_pool_base = g_region_base;
+    char* arena_base = nullptr;
+    if (arena_size > 0) {
+        const uintptr_t start =
+            reinterpret_cast<uintptr_t>(g_region_base) + g_pool_size;
+        arena_base = reinterpret_cast<char*>(AlignUp(start, arena_align));
+#ifdef MADV_HUGEPAGE
+        // Fewer translation entries for large frames; best effort.
+        (void)madvise(arena_base, arena_size, MADV_HUGEPAGE);
+#endif
     }
 
     urma_reg_seg_flag_t flag{};
@@ -367,21 +414,35 @@ bool InitPool() {
     flag.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
 
     urma_seg_cfg_t cfg{};
-    cfg.va = reinterpret_cast<uint64_t>(g_pool_base);
-    cfg.len = g_pool_size;
+    cfg.va = reinterpret_cast<uint64_t>(g_region_base);
+    cfg.len = g_region_size;
     cfg.token_id = nullptr;
     cfg.token_value = {};
     cfg.flag = flag;
-    cfg.user_ctx = reinterpret_cast<uint64_t>(g_pool_base);
+    cfg.user_ctx = reinterpret_cast<uint64_t>(g_region_base);
     cfg.iova = 0;
 
     errno = 0;
     g_pool_seg = urma_register_seg(g_context, &cfg);
     if (!g_pool_seg) {
-        PLOG(WARNING) << "Fail to urma_register_seg";
-        munmap(g_pool_base, g_pool_size);
+        PLOG(WARNING) << "Fail to urma_register_seg " << g_region_size
+                      << " bytes";
+        munmap(g_region_base, g_region_size);
+        g_region_base = nullptr;
+        g_region_size = 0;
         g_pool_base = nullptr;
         return false;
+    }
+    if (arena_base != nullptr) {
+        g_arena = new (std::nothrow) BulkArena();
+        if (g_arena == nullptr || g_arena->Init(arena_base, arena_size) != 0) {
+            LOG(WARNING) << "Fail to initialize the URMA bulk arena; the bulk "
+                            "path is disabled";
+            delete g_arena;
+            g_arena = nullptr;
+        } else {
+            SetBulkArena(g_arena);
+        }
     }
     g_pool->in_use.assign(count, 0);
     for (size_t i = 0; i < count; ++i) {
@@ -398,18 +459,48 @@ bool InitPool() {
 // All pool buffers share the same segment, so we return g_pool_seg for any
 // pool address; the per-WR length selects the slice.
 urma_target_seg_t* GetPoolSegFor(void* buf) {
-    if (g_skip_urma_init || !g_pool_seg || !g_pool_base) {
+    if (g_skip_urma_init || !g_pool_seg || !g_region_base) {
         return nullptr;
     }
     if (buf == nullptr) {
         return g_pool_seg;
     }
-    const uintptr_t base = reinterpret_cast<uintptr_t>(g_pool_base);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(g_region_base);
     const uintptr_t p = reinterpret_cast<uintptr_t>(buf);
-    if (p >= base && p - base < g_pool_size) {
+    if (p >= base && p - base < g_region_size) {
         return g_pool_seg;
     }
     return nullptr;
+}
+
+bool InRegisteredRegion(const void* buf, size_t len) {
+    if (g_skip_urma_init || !g_pool_seg || !g_region_base) {
+        return false;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(g_region_base);
+    const uintptr_t p = reinterpret_cast<uintptr_t>(buf);
+    return p >= base && len <= g_region_size &&
+           p - base <= g_region_size - len;
+}
+
+void* AppendRegisteredBuffer(butil::IOBuf* out, size_t size) {
+    return AppendSerializationBuffer(out, size, 0);
+}
+
+void* AppendSerializationBuffer(butil::IOBuf* out, size_t size, size_t reserve) {
+    BulkArena* arena = GetBulkArena();
+    if (arena == nullptr || out == nullptr || size == 0) {
+        return nullptr;
+    }
+    void* p = arena->AllocateWithReserve(size, reserve);
+    if (p == nullptr) {
+        return nullptr;
+    }
+    if (out->append_user_data(p, size, FreeBulkFrame) != 0) {
+        arena->Free(p);
+        return nullptr;
+    }
+    return p;
 }
 
 static void GlobalRelease() {
@@ -427,12 +518,19 @@ static void GlobalRelease() {
         g_default_block_size_orig = 0;
     }
     UrmaEndpoint::GlobalRelease();
+    // Only reached on initialization rollback, before any frame is handed
+    // out, so the arena can go with the region.
+    SetBulkArena(nullptr);
+    delete g_arena;
+    g_arena = nullptr;
     if (g_pool_seg) {
         urma_unregister_seg(g_pool_seg);
         g_pool_seg = nullptr;
     }
-    if (g_pool_base) {
-        munmap(g_pool_base, g_pool_size);
+    if (g_region_base) {
+        munmap(g_region_base, g_region_size);
+        g_region_base = nullptr;
+        g_region_size = 0;
         g_pool_base = nullptr;
         g_pool_size = 0;
     }
@@ -630,7 +728,10 @@ static bool GlobalUrmaInitializeImpl() {
               << " bonding=" << g_is_bonding_device
               << " max_sge=" << g_max_sge
               << " buffer_size=" << g_pool_buffer_size
-              << " buffer_count=" << g_pool->buffer_count();
+              << " buffer_count=" << g_pool->buffer_count()
+              << " bulk_arena=" << (g_arena ? g_arena->capacity() : 0)
+              << " bulk_threshold=" << (g_arena ? BulkThreshold() : 0)
+              << " bulk_chunk=" << (g_arena ? BulkChunkSize() : 0);
     return true;
 }
 

@@ -147,6 +147,45 @@ void HelloMessage::Deserialize(const void* buf) {
     seg_token_id = read32();
 }
 
+void SerializeBulkExt(const ParsedHello& hello, void* buf) {
+    uint8_t* p = static_cast<uint8_t*>(buf);
+    std::memcpy(p, "BLK1", 4);
+    p += 4;
+    uint32_t v32 = butil::HostToNet32(hello.bulk_version);
+    std::memcpy(p, &v32, 4);
+    p += 4;
+    v32 = butil::HostToNet32(hello.bulk_flags);
+    std::memcpy(p, &v32, 4);
+    p += 4;
+    v32 = butil::HostToNet32(hello.bulk_max_inflight);
+    std::memcpy(p, &v32, 4);
+    p += 4;
+    const uint64_t v64 = butil::HostToNet64(hello.bulk_max_msg);
+    std::memcpy(p, &v64, 8);
+}
+
+bool DeserializeBulkExt(const void* buf, ParsedHello* hello) {
+    const uint8_t* p = static_cast<const uint8_t*>(buf);
+    if (std::memcmp(p, "BLK1", 4) != 0) {
+        return false;
+    }
+    p += 4;
+    uint32_t v32;
+    std::memcpy(&v32, p, 4);
+    hello->bulk_version = butil::NetToHost32(v32);
+    p += 4;
+    std::memcpy(&v32, p, 4);
+    hello->bulk_flags = butil::NetToHost32(v32);
+    p += 4;
+    std::memcpy(&v32, p, 4);
+    hello->bulk_max_inflight = butil::NetToHost32(v32);
+    p += 4;
+    uint64_t v64;
+    std::memcpy(&v64, p, 8);
+    hello->bulk_max_msg = butil::NetToHost64(v64);
+    return true;
+}
+
 }  // namespace v2_wire
 
 // ============================================================================
@@ -218,9 +257,21 @@ int ReadBodyAndNegotiate(UrmaEndpoint* ep, ParsedHello* out, bool* negotiated) {
     if (!ValidHello(p)) {
         return 0;
     }
-    // Drain trailing bytes if msg_len advertises more than the fixed body.
-    if (m.msg_len > v2_wire::HELLO_PACKET_LEN) {
-        if (DrainBytes(ep, m.msg_len - v2_wire::HELLO_PACKET_LEN) < 0) {
+    // Trailing bytes: an optional bulk extension, then anything newer peers
+    // may add, which is drained.
+    size_t trailing = m.msg_len - v2_wire::HELLO_PACKET_LEN;
+    if (trailing >= v2_wire::BULK_EXT_LEN) {
+        uint8_t ext[v2_wire::BULK_EXT_LEN];
+        if (ep->ReadFromFd(ext, sizeof(ext)) < 0) {
+            return -1;
+        }
+        trailing -= sizeof(ext);
+        if (!v2_wire::DeserializeBulkExt(ext, &p)) {
+            p.bulk_version = 0;
+        }
+    }
+    if (trailing > 0) {
+        if (DrainBytes(ep, trailing) < 0) {
             return -1;
         }
     }
@@ -245,13 +296,30 @@ int DrainBytes(UrmaEndpoint* ep, size_t n) {
 // v2 client / server.
 // ============================================================================
 
+// Writes the v2 hello and, when this side supports the bulk path, the bulk
+// extension after it.
+static int WriteHelloV2(UrmaEndpoint* ep, v2_wire::HelloMessage* m,
+                        const ParsedHello& local) {
+    uint8_t packet[v2_wire::HELLO_PACKET_LEN + v2_wire::BULK_EXT_LEN];
+    size_t len = v2_wire::HELLO_PACKET_LEN;
+    if (local.bulk_version > 0) {
+        len += v2_wire::BULK_EXT_LEN;
+    }
+    m->msg_len = static_cast<uint16_t>(len);
+    std::memcpy(packet, "URMA", 4);
+    m->Serialize(packet + 4);
+    if (local.bulk_version > 0) {
+        v2_wire::SerializeBulkExt(local, packet + v2_wire::HELLO_PACKET_LEN);
+    }
+    return ep->WriteToFd(packet, len);
+}
+
 int UrmaHandshakeClientV2::SendLocalHello() {
     v2_wire::HelloMessage m;
     _ep->FillLocalHelloV2(&m);
-    uint8_t packet[v2_wire::HELLO_PACKET_LEN];
-    std::memcpy(packet, "URMA", 4);
-    m.Serialize(packet + 4);
-    return _ep->WriteToFd(packet, v2_wire::HELLO_PACKET_LEN);
+    ParsedHello local;
+    _ep->MakeLocalParsedHello(&local);
+    return WriteHelloV2(_ep, &m, local);
 }
 
 int UrmaHandshakeClientV2::ReceiveAndParseRemoteHello(ParsedHello* out,
@@ -278,9 +346,14 @@ int UrmaHandshakeServerV2::ReceiveAndParseRemoteHello(ParsedHello* out,
 int UrmaHandshakeServerV2::SendLocalHello() {
     v2_wire::HelloMessage m;
     _ep->FillLocalHelloV2(&m);
+    ParsedHello local;
+    _ep->MakeLocalParsedHello(&local);
     auto* tp = static_cast<UrmaTransport*>(_ep->_socket->_transport.get());
     if (tp->_urma_state.load(butil::memory_order_acquire) ==
         UrmaTransport::URMA_OFF) {
+        // A rejecting hello carries no extension: the client stops reading
+        // right after the fixed body and falls back to TCP.
+        local.bulk_version = 0;
         // Tell the client we are not URMA-capable: zero the version fields so
         // the client's version check fails and it falls back to TCP.
         m.hello_ver = 0;
@@ -288,10 +361,7 @@ int UrmaHandshakeServerV2::SendLocalHello() {
         m.jetty_id = 0;
         m.buffer_size = 0;
     }
-    uint8_t packet[v2_wire::HELLO_PACKET_LEN];
-    std::memcpy(packet, "URMA", 4);
-    m.Serialize(packet + 4);
-    return _ep->WriteToFd(packet, v2_wire::HELLO_PACKET_LEN);
+    return WriteHelloV2(_ep, &m, local);
 }
 
 // ============================================================================

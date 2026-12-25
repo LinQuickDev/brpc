@@ -44,4 +44,11 @@ message UrmaHello {
     required uint64 seg_va = 9;          // segment virtual address
     required uint64 seg_len = 10;        // segment length in bytes
     required uint32 seg_token_id = 11;   // segment token id
+
+    // One-sided bulk path capability (see urma_bulk.h). Absent or 0 means
+    // the peer only uses SEND/RECV for data.
+    optional uint32 bulk_version = 12;
+    optional uint32 bulk_flags = 13;
+    optional uint32 bulk_max_inflight = 14;
+    optional uint64 bulk_max_msg = 15;
 }
