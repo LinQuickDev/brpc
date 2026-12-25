@@ -29,6 +29,16 @@ V2 在 Hello 尾部携带扩展。V3 使用 UrmaHello 的可选字段 12 到 15�
 - **PUSH**。接收端通过 GRANT 授予槽位，发送端通过 WRITE 填充槽位，再以 PUSH_DONE 或 WRITE_IMM 通知完成。槽位由索引和代次标识。接收端交付数据后，只有在应用释放相应 IOBuf 后才能再次授权该槽位。
 - **按序交付**。先到达的描述符若尚未完成，后续 STREAM 和已完成的大包都需排队。IOBuf 接管内存失败时连接报错，未交付缓冲区由连接清理。
 
+## 大 protobuf 连续序列化
+
+使用 `SOCKET_MODE_URMA` 和 `baidu_std` 时，未压缩 protobuf 的序列化长度达到 `urma_bulk_threshold` 和 32 KiB，且未超过本地 Bulk 消息上限，才尝试直接写入一块注册内存。客户端在选连接前按 Channel 配置判断，因此握手回退到 TCP 时仍可能持有这块内存。服务端仅在连接已协商 Bulk 时尝试。普通 TCP Channel、JSON 和压缩消息沿用原有序列化方式。
+
+连续序列化、普通段聚合和段数超限后的整包聚合都在 Arena 锁内检查，确保本次分配后仍有一块连续空间能容纳本地最大 Bulk 消息及对齐填充。连续序列化空间不足时回退到普通 IOBuf，聚合空间不足时本次发送尝试改走 STREAM。可观察 `urma_bulk_stream_fallback_count`。这项检查只约束上述三种分配。接收帧、控制区、槽位和 STREAM 中转缓冲区仍可能消耗剩余空间。
+
+客户端 Controller 持有序列化请求体，供重试和备份请求复用。即使对端已发回 RELEASE，RPC 完成后保留 Controller 也会延长注册内存的占用时间。Reset 或析构会释放 Controller 的引用，最后一个引用释放后内存才归还 Arena。
+
+可在无其他流量时对比 `urma_bulk_gather_bytes` 和单边传输计数。使用大 protobuf 与小头部进行回显时，应看到单边传输计数增加且主体无需聚合拷贝。非连续附件或段数超限仍可能产生拷贝。
+
 ## 资源和边界
 
 | 参数 | 默认值 | 作用 |

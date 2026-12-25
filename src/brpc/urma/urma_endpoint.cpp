@@ -213,6 +213,27 @@ static size_t BulkReceiveReserve() {
     return LocalBulkMaxMsg() + LANDING_ALIGN;
 }
 
+bool UrmaEndpoint::CanSerializeBulk(const Socket* socket) {
+    if (socket == nullptr) {
+        return LocalBulkCapable();
+    }
+    if (socket->_socket_mode != SOCKET_MODE_URMA) {
+        return false;
+    }
+    const auto* tp = static_cast<const UrmaTransport*>(socket->_transport.get());
+    return tp && tp->_urma_state.load(butil::memory_order_acquire) ==
+                     UrmaTransport::URMA_ON &&
+           tp->_urma_ep && tp->_urma_ep->_framed.load(butil::memory_order_acquire);
+}
+
+void* UrmaEndpoint::TryAllocateBulkBody(butil::IOBuf* out, size_t size) {
+    const size_t limit = LocalBulkMaxMsg();
+    if (size < ZERO_COPY_MIN_REF || size < BulkThreshold() || size > limit) {
+        return nullptr;
+    }
+    return AppendSerializationBuffer(out, size, BulkReceiveReserve());
+}
+
 // ---- Globals: prepared jetty pool + poller groups ----
 struct PreparedJetty {
     UrmaResource* res;

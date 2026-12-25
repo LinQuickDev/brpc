@@ -38,6 +38,9 @@
 #include "brpc/rdma/rdma_helper.h"
 #include "brpc/policy/esp_authenticator.h"
 #include "brpc/transport_factory.h"
+#if BRPC_WITH_URMA
+#include "brpc/policy/baidu_rpc_protocol.h"
+#endif
 #include "brpc/details/controller_private_accessor.h"
 #include "brpc/details/ssl_helper.h"
 #if BRPC_WITH_FLATBUFFERS
@@ -205,6 +208,13 @@ int Channel::InitChannelOptions(const ChannelOptions* options) {
     }
 
     _serialize_request = protocol->serialize_request;
+#if BRPC_WITH_URMA
+    if (_options.socket_mode == SOCKET_MODE_URMA &&
+        _options.protocol == PROTOCOL_BAIDU_STD &&
+        _serialize_request == policy::SerializeRpcRequest) {
+        _serialize_request = policy::SerializeUrmaRpcRequest;
+    }
+#endif
     _pack_request = protocol->pack_request;
     _get_method_name = protocol->get_method_name;
 

@@ -34,6 +34,7 @@
 #include "bthread/countdown_event.h"
 #include "bvar/variable.h"
 #include "brpc/channel.h"
+#include "brpc/policy/baidu_rpc_protocol.h"
 #include "brpc/controller.h"
 #include "brpc/server.h"
 #include "brpc/urma/urma_bulk.h"
@@ -937,6 +938,123 @@ TEST_F(UrmaBulkEndToEnd, stream_survives_registered_pool_exhaustion) {
     EXPECT_TRUE(cntl.response_attachment().to_string() == payload);
 }
 
+TEST_F(UrmaBulkEndToEnd, serialization_threshold_and_fallback) {
+    ASSERT_TRUE(s_available);
+    const size_t threshold = BulkThreshold();
+    test::BytesRequest req;
+    req.set_databytes(Pattern(threshold, 3));
+    const size_t overhead = req.ByteSizeLong() - threshold;
+    for (size_t size : {threshold - 1, threshold, threshold + 1}) {
+        req.set_databytes(Pattern(size - overhead, 3));
+        ASSERT_EQ(size, req.ByteSizeLong());
+        brpc::Controller cntl;
+        butil::IOBuf body;
+        brpc::policy::SerializeUrmaRpcRequest(&body, &cntl, &req);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_EQ(req.SerializeAsString(), body.to_string());
+        const auto block = body.backing_block(0);
+        EXPECT_EQ(size >= threshold,
+                  GetBulkArena()->Contains(block.data(), block.size()));
+        if (size >= threshold) {
+            ASSERT_EQ(1u, body.backing_block_num());
+            butil::IOBuf retained = body;
+            body.clear();
+            EXPECT_EQ(req.SerializeAsString(), retained.to_string());
+        }
+    }
+
+    // A normal serializer must not opt in just because URMA is initialized.
+    brpc::Controller normal;
+    butil::IOBuf plain;
+    brpc::policy::SerializeRpcRequest(&plain, &normal, &req);
+    ASSERT_FALSE(normal.Failed());
+    EXPECT_FALSE(GetBulkArena()->Contains(plain.backing_block(0).data(), 1));
+    EXPECT_EQ(req.SerializeAsString(), plain.to_string());
+
+    // Hold the largest extent without touching its pages. Leave less than
+    // the configured receive reserve, but enough for the message itself.
+    BulkArena* arena = GetBulkArena();
+    const size_t largest = arena->largest_free();
+    ASSERT_GT(largest, 2 * BulkArena::ARENA_PAGE_SIZE);
+    butil::IOBuf held;
+    ASSERT_NE(nullptr, AppendRegisteredBuffer(
+                           &held, largest - BulkArena::ARENA_PAGE_SIZE));
+    brpc::Controller fallback;
+    butil::IOBuf body;
+    brpc::policy::SerializeUrmaRpcRequest(&body, &fallback, &req);
+    ASSERT_FALSE(fallback.Failed());
+    EXPECT_EQ(plain.to_string(), body.to_string());
+    EXPECT_FALSE(arena->Contains(body.backing_block(0).data(), 1));
+}
+
+TEST_F(UrmaBulkEndToEnd, compression_and_json_keep_normal_serializer) {
+    ASSERT_TRUE(s_available);
+    test::BytesRequest req;
+    req.set_databytes(std::string(128 * 1024, 'a'));
+    for (bool json : {false, true}) {
+        brpc::Controller cntl;
+        if (json) {
+            cntl.set_request_content_type(brpc::CONTENT_TYPE_JSON);
+        } else {
+            cntl.set_request_compress_type(brpc::COMPRESS_TYPE_ZLIB);
+        }
+        butil::IOBuf plain;
+        butil::IOBuf candidate;
+        brpc::policy::SerializeRpcRequest(&plain, &cntl, &req);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        brpc::policy::SerializeUrmaRpcRequest(&candidate, &cntl, &req);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        ASSERT_FALSE(candidate.empty());
+        EXPECT_EQ(plain.to_string(), candidate.to_string());
+        EXPECT_FALSE(GetBulkArena()->Contains(candidate.backing_block(0).data(), 1));
+    }
+}
+
+TEST_F(UrmaBulkEndToEnd, tcp_client_with_bulk_server) {
+    ASSERT_TRUE(s_available);
+    brpc::Channel channel;
+    brpc::ChannelOptions options;
+    options.socket_mode = brpc::SOCKET_MODE_TCP;
+    options.timeout_ms = 10000;
+    options.max_retry = 0;
+    const std::string addr = "127.0.0.1:" + std::to_string(s_port);
+    ASSERT_EQ(0, channel.Init(addr.c_str(), &options));
+    test::EchoService_Stub stub(&channel);
+    test::BytesRequest req;
+    test::BytesResponse res;
+    req.set_databytes(Pattern(2u << 20, 9));
+    brpc::Controller cntl;
+    stub.BytesEcho1(&cntl, &req, &res, nullptr);
+    ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+    EXPECT_EQ(req.databytes(), res.databytes());
+}
+
+TEST_F(UrmaBulkEndToEnd, registered_protobuf_avoids_gather) {
+    ASSERT_TRUE(s_available);
+    brpc::Channel channel;
+    InitChannel(&channel);
+    test::EchoService_Stub stub(&channel);
+    for (size_t len : {2u << 20, 8u << 20}) {
+        test::BytesRequest req;
+        test::BytesResponse res;
+        req.set_databytes(Pattern(len, 51));
+        brpc::Controller cntl;
+        cntl.set_request_checksum_type(brpc::CHECKSUM_TYPE_CRC32C);
+        cntl.set_request_checksum_attachment(true);
+        cntl.request_attachment().append("check");
+        const int64_t before = ReadCounter("urma_bulk_gather_bytes");
+        const int64_t tx = ReadCounter("urma_bulk_tx_pull_count") +
+                           ReadCounter("urma_bulk_tx_push_count");
+        stub.BytesEcho1(&cntl, &req, &res, nullptr);
+        ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+        EXPECT_EQ(req.databytes(), res.databytes());
+        EXPECT_EQ("check", cntl.response_attachment().to_string());
+        EXPECT_EQ(before, ReadCounter("urma_bulk_gather_bytes"));
+        EXPECT_GE(ReadCounter("urma_bulk_tx_pull_count") +
+                      ReadCounter("urma_bulk_tx_push_count"), tx + 2);
+    }
+}
+
 // Leave enough space for a gather copy, but less than one maximum READ.
 static void HoldArenaForGatherTest(butil::IOBuf* held) {
     const size_t keep = 4u << 20;
@@ -1022,6 +1140,33 @@ TEST_F(UrmaBulkEndToEnd, overflow_gather_preserves_receive_reserve) {
     EXPECT_TRUE(expected == cntl.response_attachment().to_string());
     EXPECT_GT(ReadCounter("urma_bulk_stream_fallback_count"), fallback);
     EXPECT_EQ(gathered, ReadCounter("urma_bulk_gather_bytes"));
+}
+
+TEST_F(UrmaBulkEndToEnd, completed_controller_retains_registered_body) {
+    ASSERT_TRUE(s_available);
+    brpc::Channel channel;
+    InitChannel(&channel);
+    test::EchoService_Stub stub(&channel);
+    test::BytesRequest req;
+    req.set_databytes(Pattern(2u << 20, 39));
+    BulkArena* arena = GetBulkArena();
+    for (bool reset : {true, false}) {
+        size_t retained = 0;
+        {
+            brpc::Controller cntl;
+            test::BytesResponse res;
+            stub.BytesEcho1(&cntl, &req, &res, nullptr);
+            ASSERT_FALSE(cntl.Failed()) << cntl.ErrorText();
+            EXPECT_TRUE(req.databytes() == res.databytes());
+            retained = arena->used_bytes();
+            ASSERT_GE(retained, req.ByteSizeLong());
+            if (reset) {
+                cntl.Reset();
+                EXPECT_LE(arena->used_bytes(), retained - req.ByteSizeLong());
+            }
+        }
+        EXPECT_LE(arena->used_bytes(), retained - req.ByteSizeLong());
+    }
 }
 
 TEST_F(UrmaBulkEndToEnd, registered_attachment_is_zero_copy) {

@@ -190,6 +190,10 @@ public:
     // Apply the peer's negotiated parameters (window sizes, peer jetty/seg).
     void ApplyRemoteHello(const ParsedHello& remote);
 
+    // A null socket denotes a request serialized before connection selection.
+    static bool CanSerializeBulk(const Socket* socket);
+    static void* TryAllocateBulkBody(butil::IOBuf* out, size_t size);
+
     // ---- One-sided bulk path (see urma_bulk.h) ----
     // Post up to @budget bytes of @w's chunks on this connection. Called by
     // BulkScheduler with its lock held. Returns the bytes posted. On a post

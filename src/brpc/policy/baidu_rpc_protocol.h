@@ -41,6 +41,11 @@ bool VerifyRpcRequest(const InputMessageBase* msg);
 void SerializeRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
                          const google::protobuf::Message* request);
 
+#if BRPC_WITH_URMA
+void SerializeUrmaRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
+                             const google::protobuf::Message* request);
+#endif
+
 // Pack `request' to `method' into `buf'.
 void PackRpcRequest(butil::IOBuf* buf,
                     SocketMessage**,

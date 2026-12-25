@@ -42,6 +42,10 @@
 #include "brpc/rpc_pb_message_factory.h"
 #include "brpc/policy/baidu_rpc_meta.pb.h"      // RpcRequestMeta
 #include "brpc/policy/baidu_rpc_protocol.h"
+#if BRPC_WITH_URMA
+#include <limits>
+#include "brpc/urma/urma_endpoint.h"
+#endif
 #include "brpc/policy/most_common_message.h"
 #include "brpc/policy/streaming_rpc_protocol.h"
 #include "brpc/details/usercode_backup_pool.h"
@@ -217,8 +221,38 @@ bool SerializeRpcMessage(const google::protobuf::Message& message,
     return false;
 }
 
+static bool SerializeRpcBody(const google::protobuf::Message& message,
+                             Controller& cntl, ContentType content_type,
+                             CompressType compress_type, ChecksumType checksum_type,
+                             butil::IOBuf* buf,
+                             const butil::IOBuf* checksum_attachment, bool bulk) {
+#if BRPC_WITH_URMA
+    if (bulk && content_type == CONTENT_TYPE_PB &&
+        compress_type == COMPRESS_TYPE_NONE && buf->empty()) {
+        const size_t size = message.ByteSizeLong();
+        butil::IOBuf body;
+        if (size <= static_cast<size_t>(std::numeric_limits<int>::max())) {
+            void* data = urma::UrmaEndpoint::TryAllocateBulkBody(&body, size);
+            if (data) {
+                if (!message.SerializeToArray(data, static_cast<int>(size))) {
+                    return false;
+                }
+                buf->swap(body);
+                ChecksumIn checksum_in{buf, &cntl, checksum_attachment};
+                ComputeDataChecksum(checksum_in, checksum_type);
+                return true;
+            }
+        }
+    }
+#else
+    (void)bulk;
+#endif
+    return SerializeRpcMessage(message, cntl, content_type, compress_type,
+                               checksum_type, buf, checksum_attachment);
+}
+
 static bool SerializeResponse(const google::protobuf::Message& res,
-                              Controller& cntl, butil::IOBuf& buf) {
+                              Controller& cntl, butil::IOBuf& buf, bool bulk) {
     if (res.GetDescriptor() == SerializedResponse::descriptor()) {
         buf.swap(((SerializedResponse&)res).serialized_data());
         return true;
@@ -241,8 +275,8 @@ static bool SerializeResponse(const google::protobuf::Message& res,
             checksum_attachment = &cntl.response_attachment();
         }
     }
-    if (!SerializeRpcMessage(res, cntl, content_type, compress_type,
-                             checksum_type, &buf, checksum_attachment)) {
+    if (!SerializeRpcBody(res, cntl, content_type, compress_type,
+                             checksum_type, &buf, checksum_attachment, bulk)) {
         cntl.SetFailed(ERESPONSE,
                        "Fail to serialize response=%s, "
                        "ContentType=%s, CompressType=%s, ChecksumType=%s",
@@ -362,7 +396,11 @@ void SendRpcResponse(int64_t correlation_id, Controller* cntl,
     // If user calls `SetFailed' on Controller, we don't serialize
     // response either
     if (res != nullptr && !cntl->Failed()) {
-        append_body = SerializeResponse(*res, *cntl, res_body);
+        bool bulk = false;
+#if BRPC_WITH_URMA
+        bulk = sock && urma::UrmaEndpoint::CanSerializeBulk(sock);
+#endif
+        append_body = SerializeResponse(*res, *cntl, res_body, bulk);
     }
 
     // Don't use res->ByteSize() since it may be compressed
@@ -1066,8 +1104,9 @@ void ProcessRpcResponse(InputMessageBase* msg_base) {
     accessor.OnResponse(cid, saved_error);
 }
 
-void SerializeRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
-                         const google::protobuf::Message* request) {
+static void SerializeRpcRequestImpl(butil::IOBuf* request_buf, Controller* cntl,
+                                    const google::protobuf::Message* request,
+                                    bool bulk) {
     // Check sanity of request.
     if (nullptr == request) {
         return cntl->SetFailed(EREQUEST, "`request' is NULL");
@@ -1095,8 +1134,8 @@ void SerializeRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
             checksum_attachment = &cntl->request_attachment();
         }
     }
-    if (!SerializeRpcMessage(*request, *cntl, content_type, compress_type,
-                             checksum_type, request_buf, checksum_attachment)) {
+    if (!SerializeRpcBody(*request, *cntl, content_type, compress_type,
+                             checksum_type, request_buf, checksum_attachment, bulk)) {
         return cntl->SetFailed(
             EREQUEST,
             "Fail to compress request=%s, "
@@ -1106,6 +1145,19 @@ void SerializeRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
             ChecksumTypeToCStr(checksum_type));
     }
 }
+
+void SerializeRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
+                         const google::protobuf::Message* request) {
+    SerializeRpcRequestImpl(request_buf, cntl, request, false);
+}
+
+#if BRPC_WITH_URMA
+void SerializeUrmaRpcRequest(butil::IOBuf* request_buf, Controller* cntl,
+                             const google::protobuf::Message* request) {
+    SerializeRpcRequestImpl(request_buf, cntl, request,
+                            urma::UrmaEndpoint::CanSerializeBulk(nullptr));
+}
+#endif
 
 void PackRpcRequest(butil::IOBuf* req_buf,
                     SocketMessage**,
