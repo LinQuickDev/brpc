@@ -2935,10 +2935,16 @@ bool RtmpChunkStream::OnPlay(const RtmpMessageHeader& mh,
         RTMP_WARNING(socket, mh) << "Fail to find stream_id=" << mh.stream_id;
         return false;
     }
-    // Change the chunk_stream_id of the server stream to be same with play,
-    // so that laterly user can call SendXXXMessage successfully.
-    stream_guard->_chunk_stream_id = chunk_stream_id();
     RtmpServerStream* stream = static_cast<RtmpServerStream*>(stream_guard.get());
+    {
+        BAIDU_SCOPED_LOCK(stream->_call_mutex);
+        // A pending publish response still needs its original chunk stream.
+        if (stream->_stopped ||
+            stream->_publish_state == RtmpStreamBase::PublishState::PENDING) {
+            return false;
+        }
+        stream->_chunk_stream_id = chunk_stream_id();
+    }
 
     for (size_t i = msgs.size(); i > 1; --i) {
         msgs[i-2]->next.reset(msgs[i-1].release());
@@ -3059,16 +3065,31 @@ bool RtmpChunkStream::OnCloseStream(const RtmpMessageHeader& mh,
 
 class OnPublishContinuation : public google::protobuf::Closure {
 public:
-    void Run();
-public:
+    void Run() override;
+
     butil::Status status;
     std::string publish_name;
     butil::intrusive_ptr<RtmpServerStream> publish_stream;
+
+private:
+    bool SendPublishStart();
 };
 
 void OnPublishContinuation::Run() {
     std::unique_ptr<OnPublishContinuation> delete_self(this);
-    if (!status.ok()) {
+    {
+        BAIDU_SCOPED_LOCK(publish_stream->_call_mutex);
+        if (publish_stream->_stopped) {
+            return;
+        }
+    }
+    // Keep PENDING until the response is submitted so neither play nor
+    // publish can change the chunk stream ID. Writing may call CallOnStop()
+    // synchronously, so release _call_mutex before either write.
+    bool accepted = false;
+    if (status.ok()) {
+        accepted = SendPublishStart();
+    } else {
         if (publish_stream->SendStopMessage(status.error_cstr()) != 0) {
             PLOG(WARNING) << "Fail to send StreamNotFound to "
                           << publish_stream->remote_side();
@@ -3078,8 +3099,16 @@ void OnPublishContinuation::Run() {
                          << '[' << publish_stream->stream_id() << "]: "
                          << status;
         }
-        return;
     }
+    BAIDU_SCOPED_LOCK(publish_stream->_call_mutex);
+    if (!publish_stream->_stopped) {
+        publish_stream->_publish_state = accepted
+            ? RtmpStreamBase::PublishState::ACCEPTED
+            : RtmpStreamBase::PublishState::IDLE;
+    }
+}
+
+bool OnPublishContinuation::SendPublishStart() {
     butil::IOBuf req_buf;
     {
         butil::IOBufAsZeroCopyOutputStream zc_stream(&req_buf);
@@ -3104,7 +3133,9 @@ void OnPublishContinuation::Run() {
     if (WriteWithoutOvercrowded(publish_stream->socket(), msg) != 0) {
         PLOG(WARNING) << publish_stream->remote_side() << '['
                       << publish_stream->stream_id() << "] Fail to respond publish";
+        return false;
     }
+    return true;
 }
 
 bool RtmpChunkStream::OnPublish(const RtmpMessageHeader& mh,
@@ -3149,11 +3180,17 @@ bool RtmpChunkStream::OnPublish(const RtmpMessageHeader& mh,
         RTMP_WARNING(socket, mh) << "Fail to find stream_id=" << mh.stream_id;
         return false;
     }
-    // Change the chunk_stream_id of the server stream to be same with publish,
-    // so that laterly user can call SendStopMessage successfully.
-    stream_guard->_chunk_stream_id = chunk_stream_id();
     RtmpServerStream* stream = static_cast<RtmpServerStream*>(stream_guard.get());
-    stream->_is_publish = true;
+    {
+        BAIDU_SCOPED_LOCK(stream->_call_mutex);
+        // Only one outstanding decision may enable media on this stream.
+        if (stream->_stopped ||
+            stream->_publish_state == RtmpStreamBase::PublishState::PENDING) {
+            return false;
+        }
+        stream->_publish_state = RtmpStreamBase::PublishState::PENDING;
+        stream->_chunk_stream_id = chunk_stream_id();
+    }
     OnPublishContinuation* done = new OnPublishContinuation;
     done->publish_name = publish_name;
     done->publish_stream.reset(stream, false/*not add ref*/);
@@ -3453,13 +3490,50 @@ bool RtmpChunkStream::OnPause(const RtmpMessageHeader& mh,
 
 // ============== protocol handlers =============
 
+// Size of C0 plus the magic number of simplified rtmp.
+static const size_t RTMP_SNIFF_SIZE0 = RTMP_HANDSHAKE_SIZE0 + MAGIC_NUMBER_SIZE;
+// Size of C0 plus the time and version fields of C1.
+static const size_t RTMP_SNIFF_SIZE1 = RTMP_HANDSHAKE_SIZE0 + 8;
+
 inline ParseResult IsPossiblyRtmp(const butil::IOBuf* source) {
-    const char* p = (const char*)source->fetch1();
-    if (p == nullptr) {
+    // C0 alone is too weak a signature: any payload starting with 0x03(e.g. a
+    // thrift request) would be captured by the RTMP handshake and the
+    // connection is broken. So validate C1 as well before claiming the
+    // connection.
+    const size_t len = source->length();
+    if (len < RTMP_HANDSHAKE_SIZE0) {
         return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
     }
-    if (*p != RTMP_DEFAULT_VERSION) {
+    char buf[RTMP_SNIFF_SIZE1];
+    // `fetch' may return the internal buffer instead of copying to `buf'.
+    const char* const p = (const char*)source->fetch(
+        buf, std::min<size_t>(len, sizeof(buf)));
+    if ((uint8_t)p[0] != RTMP_DEFAULT_VERSION) {
         return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+    }
+    if (len < RTMP_SNIFF_SIZE0) {
+        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+    }
+    if (memcmp(p + RTMP_HANDSHAKE_SIZE0, SIMPLIFIED_RTMP_MAGIC_NUMBER,
+               MAGIC_NUMBER_SIZE) == 0) {
+        return MakeMessage(nullptr);
+    }
+    // Reject the connection as early as possible: the version field of C1 is
+    // enough to tell whether it can be a handshake supported by brpc. The
+    // simple one requires zero, the complex one is verified by
+    // adobe_hs::C1::Load and uses FP_VERSION or FMS_VERSION.
+    if (len < RTMP_SNIFF_SIZE1) {
+        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
+    }
+    const uint32_t version = ReadBigEndian4Bytes(p + RTMP_HANDSHAKE_SIZE0 + 4);
+    if (version != 0 &&
+        version != adobe_hs::FP_VERSION &&
+        version != adobe_hs::FMS_VERSION) {
+        return MakeParseError(PARSE_ERROR_TRY_OTHERS);
+    }
+    // Both supported handshakes need the whole C0+C1.
+    if (len < RTMP_HANDSHAKE_SIZE0 + RTMP_HANDSHAKE_SIZE1) {
+        return MakeParseError(PARSE_ERROR_NOT_ENOUGH_DATA);
     }
     return MakeMessage(nullptr);
 }
@@ -3475,9 +3549,8 @@ ParseResult ParseRtmpMessage(butil::IOBuf* source, Socket *socket, bool read_eof
         const Server* server = static_cast<const Server*>(arg);
         RtmpService* service = server->options().rtmp_service;
         if (service == nullptr) {
-            // Validating RTMP protocol only checks the first byte, which
-            // is very easy to be confused with other protocols. Currently
-            // if rtmp_service is not set, the protocol is skipped w/o any
+            // RTMP shares the port with other protocols. Currently if
+            // rtmp_service is not set, the protocol is skipped w/o any
             // warning. We'll register the protocol on demand in later CI
             // to avoid the confusion from root.
             return MakeParseError(PARSE_ERROR_TRY_OTHERS);

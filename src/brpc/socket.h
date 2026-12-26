@@ -57,11 +57,8 @@ class ChannelBalancer;
 }
 namespace rdma {
 class RdmaEndpoint;
-class RdmaConnect;
-class RdmaHandshakeClientV2;
-class RdmaHandshakeServerV2;
-class RdmaHandshakeClientV3;
-class RdmaHandshakeServerV3;
+class SrqConnection;
+class RqConnection;
 }
 
 namespace urma {
@@ -75,14 +72,17 @@ class UrmaHandshakeServerV3;
 
 namespace ubring {
     class UBShmEndpoint;
-    class UBConnect;
 }
-
 class Socket;
+namespace handshake {
+class SocketHandshakeIO;
+ParseResult ParseFallbackHandshake(butil::IOBuf*, Socket*);
+}
 class AuthContext;
 class EventDispatcher;
 class Stream;
 class Transport;
+class AdapterTransport;
 
 // Set SO_SNDBUF/SO_RCVBUF according to socket_*_buffer_size flags.
 void SetSocketBufferOptions(int fd);
@@ -343,14 +343,10 @@ friend class policy::ConsistentHashingLoadBalancer;
 friend class policy::RtmpContext;
 friend class schan::ChannelBalancer;
 friend class rdma::RdmaEndpoint;
-friend class rdma::RdmaConnect;
+friend class rdma::SrqConnection;
+friend class rdma::RqConnection;
 friend class ubring::UBShmEndpoint;
-friend class ubring::UBConnect;
 friend class UBShmTransport;
-friend class rdma::RdmaHandshakeClientV2;
-friend class rdma::RdmaHandshakeServerV2;
-friend class rdma::RdmaHandshakeClientV3;
-friend class rdma::RdmaHandshakeServerV3;
 friend class urma::UrmaEndpoint;
 friend class urma::UrmaConnect;
 friend class urma::UrmaHandshakeClientV2;
@@ -365,6 +361,9 @@ friend class VersionedRefWithId<Socket>;
 friend class IOEvent<Socket>;
 friend void DereferenceSocket(Socket*);
 friend class Transport;
+friend class AdapterTransport;
+friend class handshake::SocketHandshakeIO;
+friend ParseResult handshake::ParseFallbackHandshake(butil::IOBuf*, Socket*);
 friend class TcpTransport;
 friend class RdmaTransport;
 friend class UrmaTransport;
@@ -377,6 +376,7 @@ public:
     // NOTE: User cannot create Socket from constructor. Use Create()
     // instead. It's public just because of requirement of ResourcePool.
     explicit Socket(Forbidden);
+    DISALLOW_COPY_AND_ASSIGN(Socket);
     ~Socket();
 
     // Write `msg' into this Socket and clear it. The `msg' should be an
@@ -582,9 +582,9 @@ public:
     // Return 0 on success, error code on failure.
     int FightAuthentication(int* auth_error);
 
-    // Set the authentication result and signal all the waiters.
-    // This function can only be called after a successfule
-    // `FightAuthentication', otherwise it's regarded as an error
+    // Publish the authentication result and wake all waiters. A nonzero
+    // error_code also fails the socket before the waiters are woken.
+    // Only the winner of FightAuthentication() may call this method.
     void SetAuthentication(int error_code);
 
     // Returns true iff authentication over this socket has completed
@@ -606,8 +606,12 @@ public:
     // Undo previous PopPipelinedInfo
     void GivebackPipelinedInfo(const PipelinedInfo&);
 
-    void set_preferred_index(int index) { _preferred_index = index; }
-    int preferred_index() const { return _preferred_index; }
+    void set_preferred_index(int index) {
+        _preferred_index.store(index, butil::memory_order_relaxed);
+    }
+    int preferred_index() const {
+        return _preferred_index.load(butil::memory_order_relaxed);
+    }
 
     void set_type_of_service(int tos) { _tos = tos; }
 
@@ -736,8 +740,6 @@ public:
     HttpMethod http_request_method() const { return _http_request_method; }
 
 private:
-    DISALLOW_COPY_AND_ASSIGN(Socket);
-
     int ConductError(bthread_id_t);
     int StartWrite(WriteRequest*, const WriteOptions&);
 
@@ -924,10 +926,11 @@ private:
     // [ Set in ResetFileDescriptor ]
     butil::atomic<int> _fd;  // -1 when not connected.
     int _tos;                // Type of service which is actually only 8bits.
-    int64_t _reset_fd_real_us; // When _fd was reset, in microseconds.
+    butil::atomic<int64_t> _reset_fd_real_us;      // Wall-clock us when _fd was reset.
+    butil::atomic<int64_t> _reset_fd_monotonic_us; // Monotonic us when _fd was reset.
     // ABA/version counter; written on fd reset and read via fd_version() from
     // other threads, so use relaxed atomics to avoid a data race.
-    butil::atomic<uint64_t> _fd_version;  // Only used by mysql for now.
+    butil::atomic<uint64_t> _fd_version;
 
     // Address of peer. Initialized by SocketOptions.remote_side.
     butil::EndPoint _remote_side;
@@ -968,7 +971,7 @@ private:
 
     // Last chosen index of the protocol as a heuristic value to avoid
     // iterating all protocol handlers each time.
-    int _preferred_index;
+    butil::atomic<int> _preferred_index;
 
     // Number of HC since the last SetFailed() was called. Set to 0 when the
     // socket is revived. Only set in HealthCheckTask::OnTriggeringTask()
@@ -1038,8 +1041,10 @@ private:
     SSL* _ssl_session;               // owner
     std::shared_ptr<SocketSSLContext> _ssl_ctx;
 
-    // Should use SOCKET_MODE_RDMA or SOCKET_MODE_TCP or Other, default is SOCKET_MODE_TCP Transport
+    // Requested transport for this connection.
     SocketMode _socket_mode;
+    // The top-level AdapterTransport, which selects TCP or the requested
+    // accelerated Transport.
     std::unique_ptr<Transport> _transport;
 
     // Pass from controller, for progressive reading.

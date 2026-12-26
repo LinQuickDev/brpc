@@ -88,8 +88,9 @@ file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/jsonout DESTINATION ${CMAKE_CURRENT_BINARY
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/run_tests.sh DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
 
 SET(TEST_BUTIL_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/abalist_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/aligned_memory_unittest.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/arena_unittest.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/rapidjson_allocator_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/at_exit_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/atomicops_unittest.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/baidu_thread_local_unittest.cpp
@@ -213,12 +214,6 @@ endif()
 
 # Read module-owned sources from their targets, not parent-scope variables.
 get_target_property(BUTIL_SOURCES BUTIL_LIB SOURCES)
-# Source properties are directory-scoped; reuse production CRC32C settings.
-get_target_property(butil_crc32c_options BUTIL_LIB BRPC_CRC32C_COMPILE_OPTIONS)
-if(butil_crc32c_options)
-    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/../src/butil/crc32c.cc
-        APPEND PROPERTY COMPILE_OPTIONS ${butil_crc32c_options})
-endif()
 get_target_property(BVAR_SOURCES BVAR_LIB SOURCES)
 set(SOURCES)
 foreach(component BVAR BTHREAD JSON2PB MCPACK2PB BRPC)
@@ -230,7 +225,7 @@ add_library(BUTIL_DEBUG_LIB OBJECT ${BUTIL_SOURCES})
 add_library(SOURCES_DEBUG_LIB OBJECT ${SOURCES})
 add_dependencies(SOURCES_DEBUG_LIB PROTO_LIB)
 target_link_libraries(BUTIL_DEBUG_LIB PRIVATE brpc_test_config)
-target_link_libraries(SOURCES_DEBUG_LIB PRIVATE brpc_test_config brpc_leveldb)
+target_link_libraries(SOURCES_DEBUG_LIB PRIVATE brpc_test_config brpc_leveldb brpc_crc32c)
 
 # shared library needs POSITION_INDEPENDENT_CODE
 set_property(TARGET ${BUTIL_DEBUG_LIB} PROPERTY POSITION_INDEPENDENT_CODE 1)
@@ -318,6 +313,16 @@ if(WITH_FLATBUFFERS)
         add_test(NAME ${FB_TEST} COMMAND ${FB_TEST})
     endforeach()
 
+    if(WITH_RDMA)
+        # Requires real RDMA hardware; build and run explicitly, outside CTest.
+        add_executable(brpc_flatbuffers_rdma_unittest EXCLUDE_FROM_ALL
+            brpc_flatbuffers_rdma_unittest.cpp "${FLATBUFFERS_TEST_HEADER}")
+        target_include_directories(brpc_flatbuffers_rdma_unittest BEFORE PRIVATE
+            "${BRPC_GTEST_INCLUDE_DIR}")
+        target_link_libraries(brpc_flatbuffers_rdma_unittest PRIVATE
+            brpc-static brpc_test_config gtest ${DYNAMIC_LIB})
+    endif()
+
     # The same probe compiled with the OFF configuration must report the same
     # layout; the ON validation runs both and compares their output.
     set(WITH_FLATBUFFERS_VAL 0)
@@ -342,7 +347,8 @@ file(GLOB BRPC_UNITTESTS "brpc_*_unittest.cpp")
 list(REMOVE_ITEM BRPC_UNITTESTS
     "${CMAKE_CURRENT_SOURCE_DIR}/brpc_collector_premain_unittest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/brpc_flatbuffers_unittest.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/brpc_flatbuffers_protocol_unittest.cpp")
+    "${CMAKE_CURRENT_SOURCE_DIR}/brpc_flatbuffers_protocol_unittest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/brpc_flatbuffers_rdma_unittest.cpp")
 foreach(BRPC_UT ${BRPC_UNITTESTS})
     get_filename_component(BRPC_UT_WE ${BRPC_UT} NAME_WE)
     add_executable(${BRPC_UT_WE} ${BRPC_UT} $<TARGET_OBJECTS:TEST_PROTO_LIB>)
@@ -376,6 +382,10 @@ if(BUILD_FUZZ_TESTS)
         fuzz_baidu_rpc fuzz_mongo fuzz_memcache
         fuzz_couchbase fuzz_streaming fuzz_http_parser fuzz_amf
         fuzz_rtmp)
+
+    if(WITH_THRIFT)
+        list(APPEND FUZZ_TARGETS fuzz_thrift)
+    endif()
 
 
     foreach(target ${FUZZ_TARGETS})

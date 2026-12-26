@@ -1522,7 +1522,6 @@ size_t http_parser_execute (http_parser *parser,
                 parser->header_state = h_general;
               } else if (parser->index == sizeof(TRANSFER_ENCODING)-2) {
                 parser->header_state = h_transfer_encoding;
-                parser->uses_transfer_encoding = 1;
               }
               break;
 
@@ -1565,6 +1564,15 @@ size_t http_parser_execute (http_parser *parser,
         }
 
         if (ch == ':') {
+          if (parser->header_state == h_transfer_encoding) {
+            /* Multiple `Transfer-Encoding` headers are one list (RFC 7230
+             * 3.2.2), so `chunked` from an earlier line is no longer final.
+             * Clear it here rather than at value start so that an empty
+             * value also resets it.
+             */
+            parser->flags &= ~F_CHUNKED;
+            parser->uses_transfer_encoding = 1;
+          }
           parser->state = s_header_value_discard_ws;
           CALLBACK_DATA(header_field);
           break;
@@ -1875,6 +1883,16 @@ size_t http_parser_execute (http_parser *parser,
           parser->state = s_header_value_discard_ws;
           break;
         } else {
+          /* RFC 9110 8.6: Content-Length = 1*DIGIT. An empty value must not
+           * be silently treated as absent, or the message framing becomes
+           * ambiguous (a request smuggling primitive). Reject it like any
+           * other invalid Content-Length before handing the empty value to
+           * the callback, matching upstream http-parser's processing order.
+           */
+          if (parser->header_state == h_content_length) {
+            SET_ERRNO(HPE_INVALID_CONTENT_LENGTH);
+            goto error;
+          }
           /* header value was empty */
           MARK(header_value);
           parser->state = s_header_field_start;
@@ -2116,6 +2134,15 @@ size_t http_parser_execute (http_parser *parser,
         if (ch == CR) {
           parser->state = s_chunk_size_almost_done;
           break;
+        }
+        /* RFC 9112 7.1.1 allows no CTL other than HTAB in a chunk extension.
+         * A bare LF here used to be skipped as part of the extension, while
+         * a peer that ends the chunk-size line at LF reads the next bytes as
+         * chunk data, so the two disagree about where the request ends.
+         */
+        if (ch == LF || !IS_HEADER_CHAR(ch)) {
+          SET_ERRNO(HPE_INVALID_CHUNK_SIZE);
+          goto error;
         }
         break;
       }

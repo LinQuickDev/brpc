@@ -19,6 +19,7 @@
 
 // Date: Fri May 20 15:52:22 CST 2016
 
+#include <functional>
 #include <limits>
 #include <sys/ioctl.h>
 #include <sys/types.h>
@@ -38,6 +39,7 @@
 #include "brpc/server.h"
 #include "brpc/controller.h"
 #include "brpc/rtmp.h"
+#include "brpc/ts.h"
 #include "brpc/amf.h"
 
 namespace brpc {
@@ -1083,6 +1085,85 @@ TEST(RtmpTest, avc_seq_header_sps_exp_golomb) {
     ASSERT_EQ(80, avc.height);
 }
 
+// Create() wrote fields of the record (lengthSizeMinusOne, profile, level,
+// SPS/PPS lists) before all of its checks had passed, so a rejected sequence
+// header clobbered a record that had been parsed successfully before.
+// TsWriter keeps muxing with its record after a rejected header, and
+// AVCNaluIterator then trips CHECK_NE(_length_size_minus1, 2u) on the next
+// video frame. A rejected header must leave the record untouched.
+TEST(RtmpTest, avc_seq_header_rejected_length_size_keeps_record) {
+    // Same baseline SPS as the exp-golomb test above, lengthSizeMinusOne=3.
+    const char sps[7] = { 0x67, 0x42, 0x00, 0x1E, (char)0xdc, 0x52, (char)0xc0 };
+    const char sps_len_be[2] = { 0x00, (char)sizeof(sps) };
+    const char pps[4] = { 0x68, (char)0xce, 0x38, (char)0x80 };
+    const char pps_len_be[2] = { 0x00, (char)sizeof(pps) };
+    butil::IOBuf good;
+    const char good_head[6] = { 0x01, 0x42, 0x00, 0x1E, (char)0xff, (char)0xe1 };
+    good.append(good_head, sizeof(good_head));
+    good.append(sps_len_be, sizeof(sps_len_be));
+    good.append(sps, sizeof(sps));
+    good.push_back('\1'); // numPPS=1
+    good.append(pps_len_be, sizeof(pps_len_be));
+    good.append(pps, sizeof(pps));
+
+    brpc::AVCDecoderConfigurationRecord avc;
+    ASSERT_TRUE(avc.Create(good).ok());
+    ASSERT_EQ(3, avc.length_size_minus1);
+    ASSERT_EQ(brpc::AVC_PROFILE_BASELINE, avc.avc_profile);
+    ASSERT_EQ(1u, avc.sps_list.size());
+    ASSERT_EQ(1u, avc.pps_list.size());
+
+    // The same record with lengthSizeMinusOne=2, which Create() rejects.
+    butil::IOBuf bad;
+    const char bad_head[6] = { 0x01, 0x4d, 0x00, 0x1F, (char)0xfe, (char)0xe1 };
+    bad.append(bad_head, sizeof(bad_head));
+    bad.append(sps_len_be, sizeof(sps_len_be));
+    bad.append(sps, sizeof(sps));
+    bad.push_back('\0'); // numPPS=0
+
+    ASSERT_FALSE(avc.Create(bad).ok());
+    ASSERT_EQ(3, avc.length_size_minus1);
+    ASSERT_EQ(brpc::AVC_PROFILE_BASELINE, avc.avc_profile);
+    ASSERT_EQ(1u, avc.sps_list.size());
+    ASSERT_EQ(1u, avc.pps_list.size());
+
+    // A valid lengthSizeMinusOne=1 but truncated before numPPS, so Create()
+    // fails after the SPS has been parsed.
+    butil::IOBuf truncated;
+    const char trunc_head[6] = { 0x01, 0x4d, 0x00, 0x1F, (char)0xfd, (char)0xe1 };
+    truncated.append(trunc_head, sizeof(trunc_head));
+    truncated.append(sps_len_be, sizeof(sps_len_be));
+    truncated.append(sps, sizeof(sps));
+
+    ASSERT_FALSE(avc.Create(truncated).ok());
+    ASSERT_EQ(3, avc.length_size_minus1);
+    ASSERT_EQ(brpc::AVC_PROFILE_BASELINE, avc.avc_profile);
+    ASSERT_EQ(1u, avc.sps_list.size());
+    ASSERT_EQ(1u, avc.pps_list.size());
+    ASSERT_EQ(std::string(pps, sizeof(pps)), avc.pps_list[0]);
+}
+
+// pic_width_in_mbs_minus1 is a ue(v) that decodes up to 2^31-2, and ParseSPS
+// computed (pic_width_in_mbs_minus1 + 1) * 16 in int. Here it is
+// ue(268435454), so the product overflowed (UB, width came out as -16) and the
+// record was accepted. It must be rejected instead.
+TEST(RtmpTest, avc_seq_header_sps_oversized_picture) {
+    butil::IOBuf buf;
+    const char head[6] = { 0x01, 0x42, 0x00, 0x1E, (char)0xff, (char)0xe1 };
+    buf.append(head, sizeof(head));
+    // Same fields as avc_seq_header_sps_exp_golomb, except that
+    // pic_width_in_mbs_minus1 = ue(2^28-2) and pic_height_in_map_units_minus1 = ue(0).
+    const char sps[12] = { 0x67, 0x42, 0x00, 0x1E, (char)0xdc, 0x00, 0x00, 0x00,
+                           0x3f, (char)0xff, (char)0xff, (char)0xff };
+    const char len_be[2] = { 0x00, (char)sizeof(sps) };
+    buf.append(len_be, sizeof(len_be));
+    buf.append(sps, sizeof(sps));
+    buf.push_back('\0'); // numPPS=0
+
+    brpc::AVCDecoderConfigurationRecord avc;
+    ASSERT_FALSE(avc.Create(buf).ok());
+}
+
 static void AppendBigEndian3Bytes(std::string* s, uint32_t v) {
     s->push_back((char)((v >> 16) & 0xFF));
     s->push_back((char)((v >> 8) & 0xFF));
@@ -1138,6 +1219,54 @@ TEST(RtmpTest, flv_reader_rejects_zero_datasize_audio_tag) {
     brpc::RtmpAudioMessage amsg;
     ASSERT_FALSE(reader.Read(&amsg).ok());
     ASSERT_EQ(before, buf.size());
+}
+
+static brpc::RtmpAudioMessage MakeAACMessage(brpc::FlvAACPacketType type,
+                                             const std::string& payload) {
+    brpc::RtmpAudioMessage msg;
+    msg.timestamp = 0;
+    msg.codec = brpc::FLV_AUDIO_AAC;
+    msg.rate = brpc::FLV_SOUND_RATE_44100HZ;
+    msg.bits = brpc::FLV_SOUND_16BIT;
+    msg.type = brpc::FLV_SOUND_STEREO;
+    msg.data.push_back((char)type);
+    msg.data.append(payload);
+    return msg;
+}
+
+// Returns the 13-bit frame_length of the first ADTS header in `ts', or -1.
+static int FindADTSFrameLength(const butil::IOBuf& ts) {
+    const std::string s = ts.to_string();
+    for (size_t i = 0; i + 7 <= s.size(); ++i) {
+        if ((uint8_t)s[i] == 0xff && (uint8_t)s[i + 1] == 0xf9) {
+            return (((uint8_t)s[i + 3] & 0x03) << 11) |
+                ((uint8_t)s[i + 4] << 3) | ((uint8_t)s[i + 5] >> 5);
+        }
+    }
+    return -1;
+}
+
+TEST(RtmpTest, ts_writer_aac_frame_length_fits_adts_header) {
+    butil::IOBuf out;
+    brpc::TsWriter writer(&out);
+    // AudioSpecificConfig: AAC-LC, 44.1kHz, stereo.
+    ASSERT_TRUE(writer.Write(MakeAACMessage(
+        brpc::FLV_AAC_PACKET_SEQUENCE_HEADER, std::string("\x12\x10", 2))).ok());
+
+    // ADTS frame_length is 13 bits and includes the 7-byte header, so the
+    // largest raw AAC frame that can be framed is 8191 - 7 = 8184 bytes.
+    ASSERT_TRUE(writer.Write(MakeAACMessage(
+        brpc::FLV_AAC_PACKET_RAW, std::string(8184, '\0'))).ok());
+    ASSERT_EQ(8191, FindADTSFrameLength(out));
+
+    // One byte more used to wrap frame_length to 0, writing an ADTS header
+    // shorter than itself.
+    out.clear();
+    ASSERT_FALSE(writer.Write(MakeAACMessage(
+        brpc::FLV_AAC_PACKET_RAW, std::string(8185, '\0'))).ok());
+    ASSERT_FALSE(writer.Write(MakeAACMessage(
+        brpc::FLV_AAC_PACKET_RAW, std::string(0x1fff, '\0'))).ok());
+    ASSERT_TRUE(out.empty());
 }
 
 // Abort discards an incomplete message without deleting the chunk stream,
@@ -1312,13 +1441,346 @@ TEST(RtmpTest, reject_unauthenticated_connection) {
     // RTMP messages are handled inside the parser and never reach
     // InputMessenger's authentication hook. With ServerOptions.auth set the
     // connection must be rejected before any handshaking happens.
+    std::string c0c1(1 + 1536, '\0');  // simple handshaking
+    c0c1[0] = '\x03';                  // C0 (version)
     butil::IOBuf buf;
-    buf.append("\x03", 1);  // C0 (version)
+    buf.append(c0c1.data(), c0c1.size());
     brpc::ParseResult pr = brpc::policy::ParseRtmpMessage(
         &buf, socket.get(), false, &server);
     ASSERT_EQ(brpc::PARSE_ERROR_ABSOLUTELY_WRONG, pr.error());
     ASSERT_EQ(nullptr, socket->parsing_context());
 
+    server.Stop(0);
+    server.Join();
+}
+
+// Create a socket for ParseRtmpMessage to respond the handshaking on. The
+// returned fd is the peer end which receives the responses.
+static brpc::SocketId CreatePairedSocket(int* peer_fd) {
+    int fds[2];
+    EXPECT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    *peer_fd = fds[0];
+    brpc::SocketId socket_id;
+    brpc::SocketOptions socket_options;
+    socket_options.fd = fds[1];
+    EXPECT_EQ(0, brpc::Socket::Create(socket_options, &socket_id));
+    return socket_id;
+}
+
+class DeferredPublishStream : public PublishStream {
+public:
+    DeferredPublishStream() : PublishStream(0) {}
+
+    void OnPublish(const std::string&, brpc::RtmpPublishType,
+                   butil::Status* status,
+                   google::protobuf::Closure* done) override {
+        publish_status = status;
+        publish_done = done;
+    }
+
+    void OnMetaData(brpc::RtmpMetaData*, const butil::StringPiece&) override {
+        ++metadata_count;
+    }
+
+    int SendStopMessage(const butil::StringPiece& error) override {
+        std::function<void()> hook;
+        hook.swap(before_stop_message);
+        if (hook) {
+            hook();
+        }
+        return RtmpServerStream::SendStopMessage(error);
+    }
+
+    std::function<void()> before_stop_message;
+    butil::Status* publish_status{nullptr};
+    google::protobuf::Closure* publish_done{nullptr};
+    int metadata_count{0};
+};
+
+class DeferredPublishService : public brpc::RtmpService {
+public:
+    brpc::RtmpServerStream* NewStream(
+        const brpc::RtmpConnectRequest&) override {
+        streams.emplace_back(new DeferredPublishStream);
+        return streams.back().get();
+    }
+
+    std::vector<butil::intrusive_ptr<DeferredPublishStream>> streams;
+};
+
+TEST(RtmpTest, multiplexed_publish_dispatches_media_only_after_acceptance) {
+    DeferredPublishService service;
+    int peer_fd = -1;
+    brpc::SocketId id = CreatePairedSocket(&peer_fd);
+    butil::fd_guard peer_guard(peer_fd);
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    auto ctx = new brpc::policy::RtmpContext(nullptr, nullptr);
+    socket->reset_parsing_context(ctx);
+    ctx->_service = &service;
+    ctx->_connect_req.set_stream_multiplexing(true);
+    brpc::policy::RtmpChunkStream chunk(ctx, 3);
+
+    for (int i = 0; i < 2; ++i) {
+        butil::IOBuf request;
+        {
+            butil::IOBufAsZeroCopyOutputStream output(&request);
+            brpc::AMFOutputStream out(&output);
+            brpc::WriteAMFNumber(i + 2, &out);
+            brpc::AMFObject command;
+            command.SetString("CommandName", "publish");
+            command.SetString("StreamName", i == 0 ? "rejected" : "accepted");
+            brpc::WriteAMFObject(command, &out);
+            ASSERT_TRUE(out.good());
+        }
+        butil::IOBufAsZeroCopyInputStream input(request);
+        brpc::AMFInputStream in(&input);
+        ASSERT_TRUE(chunk.OnCreateStream(brpc::policy::RtmpMessageHeader(),
+                                         &in, socket.get()));
+    }
+    ASSERT_EQ(2u, service.streams.size());
+    DeferredPublishStream* rejected = service.streams[0].get();
+    DeferredPublishStream* accepted = service.streams[1].get();
+    ASSERT_NE(nullptr, rejected->publish_done);
+    ASSERT_NE(nullptr, accepted->publish_done);
+
+    auto dispatch = [&](DeferredPublishStream* stream) {
+        brpc::policy::RtmpMessageHeader header;
+        header.stream_id = stream->stream_id();
+        butil::IOBuf audio;
+        audio.append("\xaf\x01", 2);
+        chunk.OnAudioMessage(header, &audio, socket.get());
+        butil::IOBuf video;
+        video.append("\x17\x01", 2);
+        chunk.OnVideoMessage(header, &video, socket.get());
+        butil::IOBuf data;
+        {
+            butil::IOBufAsZeroCopyOutputStream output(&data);
+            brpc::AMFOutputStream out(&output);
+            brpc::WriteAMFString("onMetaData", &out);
+            brpc::WriteAMFObject(brpc::AMFObject(), &out);
+        }
+        chunk.OnDataMessageAMF0(header, &data, socket.get());
+    };
+
+    // Keep the connection open without relying on client-side cleanup.
+    rejected->publish_status->set_error(EPERM, "Rejected");
+    rejected->publish_done->Run();
+    EXPECT_FALSE(socket->Failed());
+    butil::intrusive_ptr<brpc::RtmpStreamBase> found;
+    EXPECT_TRUE(ctx->FindMessageStream(rejected->stream_id(), &found));
+    EXPECT_EQ(rejected, found.get());
+    dispatch(rejected);
+    EXPECT_FALSE(rejected->has_data_ever());
+    EXPECT_EQ(0, rejected->_called_on_first_message);
+    EXPECT_EQ(0, rejected->_naudiomsg);
+    EXPECT_EQ(0, rejected->_nvideomsg);
+    EXPECT_EQ(0, rejected->metadata_count);
+
+    dispatch(accepted);
+    EXPECT_FALSE(accepted->has_data_ever());
+    accepted->publish_done->Run();
+    dispatch(accepted);
+    EXPECT_EQ(1, accepted->_called_on_first_message);
+    EXPECT_EQ(1, accepted->_naudiomsg);
+    EXPECT_EQ(1, accepted->_nvideomsg);
+    EXPECT_EQ(1, accepted->metadata_count);
+    ASSERT_EQ(0, socket->SetFailed());
+    rejected->assertions_on_stop();
+    accepted->assertions_on_stop();
+}
+
+TEST(RtmpTest, publish_response_keeps_original_chunk_stream) {
+    DeferredPublishService service;
+    int peer_fd = -1;
+    brpc::SocketId id = CreatePairedSocket(&peer_fd);
+    butil::fd_guard peer_guard(peer_fd);
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+    auto ctx = new brpc::policy::RtmpContext(nullptr, nullptr);
+    socket->reset_parsing_context(ctx);
+    ctx->_service = &service;
+    ctx->_connect_req.set_stream_multiplexing(true);
+    brpc::policy::RtmpMessageHeader header;
+    auto command = [&](uint32_t chunk_id, const std::string& name) {
+        butil::IOBuf request;
+        {
+            butil::IOBufAsZeroCopyOutputStream output(&request);
+            brpc::AMFOutputStream out(&output);
+            brpc::WriteAMFString(name, &out);
+            brpc::WriteAMFUint32(name == "createStream" ? 2 : 0, &out);
+            brpc::WriteAMFNull(&out);
+            if (name != "createStream") {
+                brpc::WriteAMFString("stream", &out);
+            }
+            if (name == "publish") {
+                brpc::WriteAMFString("live", &out);
+            }
+            EXPECT_TRUE(out.good());
+        }
+        return ctx->GetChunkStream(chunk_id)->OnCommandMessageAMF0(
+            header, &request, socket.get());
+    };
+    ASSERT_TRUE(command(2, "createStream"));
+    ASSERT_EQ(1u, service.streams.size());
+    DeferredPublishStream* stream = service.streams[0].get();
+    header.stream_id = stream->stream_id();
+    ASSERT_TRUE(command(3, "publish"));
+    ASSERT_NE(nullptr, stream->publish_done);
+
+    // Interleave new commands exactly when the rejection is about to read
+    // the chunk stream ID, without depending on thread scheduling.
+    bool attempted = false;
+    stream->before_stop_message = [&] {
+        attempted = true;
+        EXPECT_FALSE(command(4, "publish"));
+        EXPECT_FALSE(command(5, "play"));
+        EXPECT_EQ(3u, stream->chunk_stream_id());
+    };
+    stream->publish_status->set_error(EPERM, "Rejected");
+    stream->publish_done->Run();
+    EXPECT_TRUE(attempted);
+    EXPECT_FALSE(socket->Failed());
+
+    // The ID can change again once the rejection has been submitted.
+    ASSERT_TRUE(command(4, "publish"));
+    EXPECT_EQ(4u, stream->chunk_stream_id());
+    stream->publish_done->Run();
+    ASSERT_EQ(0, socket->SetFailed());
+    stream->assertions_on_stop();
+}
+
+TEST(RtmpTest, payload_starting_with_c0_version_tries_others) {
+    PlayingDummyService rtmp_service;
+    brpc::Server server;
+    brpc::ServerOptions server_opt;
+    server_opt.rtmp_service = &rtmp_service;
+    ASSERT_EQ(0, server.Start(0, &server_opt));
+
+    int peer_fd = -1;
+    const brpc::SocketId socket_id = CreatePairedSocket(&peer_fd);
+    butil::fd_guard peer_guard(peer_fd);
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(socket_id, &socket));
+
+    // A frame of another protocol sharing the port, which starts with the rtmp
+    // version by accident, must not be captured by rtmp.
+    butil::IOBuf buf;
+    std::string payload(1 + 1536, '\x03');
+    buf.append(payload.data(), payload.size());
+    brpc::ParseResult pr = brpc::policy::ParseRtmpMessage(
+        &buf, socket.get(), false, &server);
+    ASSERT_EQ(brpc::PARSE_ERROR_TRY_OTHERS, pr.error());
+    ASSERT_EQ(nullptr, socket->parsing_context());
+
+    // A single 0x03 byte is not enough to tell whether it is rtmp.
+    butil::IOBuf shorter;
+    shorter.append("\x03", 1);
+    pr = brpc::policy::ParseRtmpMessage(&shorter, socket.get(), false, &server);
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+    ASSERT_EQ(nullptr, socket->parsing_context());
+
+    // The version field of C1 is checked as soon as it is available, so a
+    // non-rtmp payload shorter than C0+C1 falls through without waiting for
+    // all of them to arrive.
+    butil::IOBuf partial;
+    std::string partial_payload(100, '\x03');
+    partial.append(partial_payload.data(), partial_payload.size());
+    pr = brpc::policy::ParseRtmpMessage(&partial, socket.get(), false, &server);
+    ASSERT_EQ(brpc::PARSE_ERROR_TRY_OTHERS, pr.error());
+    ASSERT_EQ(nullptr, socket->parsing_context());
+
+    ASSERT_EQ(0, socket->SetFailed());
+    socket.reset();
+    server.Stop(0);
+    server.Join();
+}
+
+TEST(RtmpTest, simple_handshake_accepted_after_c0c1_complete) {
+    PlayingDummyService rtmp_service;
+    brpc::Server server;
+    brpc::ServerOptions server_opt;
+    server_opt.rtmp_service = &rtmp_service;
+    ASSERT_EQ(0, server.Start(0, &server_opt));
+
+    int peer_fd = -1;
+    const brpc::SocketId socket_id = CreatePairedSocket(&peer_fd);
+    butil::fd_guard peer_guard(peer_fd);
+    timeval tv = { 2, 0 };
+    ASSERT_EQ(0, setsockopt(peer_guard, SOL_SOCKET, SO_RCVTIMEO,
+                            &tv, sizeof(tv)));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(socket_id, &socket));
+
+    // Simple handshaking: C0(version) + C1(time, zero-version, random)
+    std::string c0c1(1 + 1536, '\0');
+    c0c1[0] = '\x03';
+
+    // A fragmented C0+C1 must not claim the connection.
+    butil::IOBuf buf;
+    buf.append(c0c1.data(), 100);
+    brpc::ParseResult pr = brpc::policy::ParseRtmpMessage(
+        &buf, socket.get(), false, &server);
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+    ASSERT_EQ(nullptr, socket->parsing_context());
+
+    // The connection is accepted once C0+C1 is completed, and S0+S1+S2 is
+    // written back. ParseRtmpMessage still waits for C2 at this moment.
+    buf.append(c0c1.data() + 100, c0c1.size() - 100);
+    pr = brpc::policy::ParseRtmpMessage(&buf, socket.get(), false, &server);
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error());
+    ASSERT_NE(nullptr, socket->parsing_context());
+
+    char s0s1s2[1 + 1536 + 1536];
+    size_t nread = 0;
+    while (nread < sizeof(s0s1s2)) {
+        const ssize_t nr = HANDLE_EINTR(read(
+            peer_guard, s0s1s2 + nread, sizeof(s0s1s2) - nread));
+        ASSERT_GT(nr, 0);
+        nread += nr;
+    }
+    ASSERT_EQ(0x03, (uint8_t)s0s1s2[0]);
+
+    ASSERT_EQ(0, socket->SetFailed());
+    socket.reset();
+    server.Stop(0);
+    server.Join();
+}
+
+TEST(RtmpTest, complex_handshake_c1_is_accepted) {
+    PlayingDummyService rtmp_service;
+    brpc::Server server;
+    brpc::ServerOptions server_opt;
+    server_opt.rtmp_service = &rtmp_service;
+    ASSERT_EQ(0, server.Start(0, &server_opt));
+
+    int peer_fd = -1;
+    const brpc::SocketId socket_id = CreatePairedSocket(&peer_fd);
+    butil::fd_guard peer_guard(peer_fd);
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(socket_id, &socket));
+
+    // C1 of the complex handshaking is verified by adobe_hs::C1::Load after
+    // the connection is claimed, sniffing only checks its version field.
+    // The all-zero C1 fails the verification and falls back to the simple
+    // handshaking, which is not relevant here.
+    std::string c0c1(1 + 1536, '\0');
+    c0c1[0] = '\x03';                        // C0 (version)
+    char* const version = &c0c1[1 + 4];      // C1.version
+    version[0] = '\x80';
+    version[1] = '\x00';
+    version[2] = '\x07';
+    version[3] = '\x02';                     // adobe_hs::FP_VERSION
+
+    butil::IOBuf buf;
+    buf.append(c0c1.data(), c0c1.size());
+    const brpc::ParseResult pr = brpc::policy::ParseRtmpMessage(
+        &buf, socket.get(), false, &server);
+    ASSERT_NE(nullptr, socket->parsing_context());
+    ASSERT_EQ(brpc::PARSE_ERROR_NOT_ENOUGH_DATA, pr.error()); // waiting C2
+
+    ASSERT_EQ(0, socket->SetFailed());
+    socket.reset();
     server.Stop(0);
     server.Join();
 }

@@ -33,6 +33,7 @@ namespace brpc {
 namespace policy {
 class RtmpContext;
 class RtmpChunkStream;
+class OnPublishContinuation;
 class OnServerStreamCreated;
 }
 class RtmpClientImpl;
@@ -325,6 +326,7 @@ struct AVCDecoderConfigurationRecord {
     std::vector<std::string> pps_list;
 
 private:
+    butil::Status Parse(const void* data, size_t len);
     butil::Status ParseSPS(const butil::StringPiece& buf, size_t sps_length);
 };
 std::ostream& operator<<(std::ostream&, const AVCDecoderConfigurationRecord&);
@@ -617,7 +619,10 @@ public:
 protected:
 friend class policy::RtmpContext;
 friend class policy::RtmpChunkStream;
+friend class policy::OnPublishContinuation;
 friend class policy::OnServerStreamCreated;
+
+    enum class PublishState : uint8_t { IDLE, PENDING, ACCEPTED };
     
     virtual ~RtmpStreamBase();
 
@@ -642,6 +647,9 @@ friend class policy::OnServerStreamCreated;
     bool _stopped;  // True when OnStop() was called.
     bool _processing_msg; // True when OnXXXMessage/OnMetaData/OnCuePoint are called.
     bool _has_data_ever;
+    // Server-side only. Protected by _call_mutex since OnPublish can finish
+    // asynchronously while the connection continues to receive messages.
+    PublishState _publish_state{PublishState::IDLE};
     uint32_t _message_stream_id;
     uint32_t _chunk_stream_id;
     int64_t _create_realtime_us;
@@ -1085,8 +1093,11 @@ public:
     
     // Called when receiving a publish request.
     // Call status->set_error() when the publish request is rejected.
-    // Call done->Run() when the publish request is processed (either accepted
-    // Returns 0 on success, -1 otherwise.
+    // Call done->Run() on both success and failure. Incoming media is dropped
+    // until the publish request is accepted and its response is queued.
+    // While a publish request is pending, additional play and publish commands
+    // on this stream are ignored. A rejected stream keeps its ID until the
+    // client deletes it or disconnects.
     virtual void OnPublish(const std::string& stream_name,
                            RtmpPublishType publish_type,
                            butil::Status* status,
@@ -1120,7 +1131,6 @@ friend class policy::RtmpChunkStream;
     void OnStopInternal();
     // Indicating the client supports multiple streams over one connection.
     bool _client_supports_stream_multiplexing;
-    bool _is_publish;
     bthread_id_t _onfail_id;
 };
 

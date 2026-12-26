@@ -117,6 +117,52 @@ protected:
     };
 };
 
+// A failed object must survive OnCreated until Create has captured its ID.
+struct CreateRaceContext {
+    brpc::VRefId original = brpc::INVALID_VREF_ID;
+    brpc::VRefId replacement = brpc::INVALID_VREF_ID;
+    int nested_create_rc = -1;
+    int recycles = 0;
+    int recycles_in_callback = -1;
+};
+
+class CreateRaceObject : public brpc::VersionedRefWithId<CreateRaceObject> {
+public:
+    explicit CreateRaceObject(Forbidden f) : VersionedRefWithId(f) {}
+
+    int OnCreated(CreateRaceContext* ctx) {
+        _ctx = ctx;
+        if (ctx != nullptr) {
+            ctx->original = id();
+            SetFailed();
+            ctx->nested_create_rc = Create(&ctx->replacement, nullptr);
+            ctx->recycles_in_callback = ctx->recycles;
+        }
+        return 0;
+    }
+
+    void BeforeRecycled() {
+        if (_ctx != nullptr) {
+            ++_ctx->recycles;
+        }
+    }
+
+private:
+    CreateRaceContext* _ctx = nullptr;
+};
+
+TEST_F(SocketTest, create_keeps_reference_until_id_is_returned) {
+    CreateRaceContext ctx;
+    brpc::VRefId returned = brpc::INVALID_VREF_ID;
+    ASSERT_EQ(0, CreateRaceObject::Create(&returned, &ctx));
+    ASSERT_EQ(0, ctx.nested_create_rc);
+    EXPECT_EQ(ctx.original, returned);
+    EXPECT_NE(ctx.replacement, returned);
+    EXPECT_EQ(0, ctx.recycles_in_callback);
+    EXPECT_EQ(1, ctx.recycles);
+    EXPECT_EQ(0, CreateRaceObject::SetFailedById(ctx.replacement));
+}
+
 brpc::Socket* global_sock = nullptr;
 
 class CheckRecycle : public brpc::SocketUser {
@@ -472,6 +518,43 @@ TEST_F(SocketTest, failed_socket_before_handshake_releases_queued_writes) {
         }
         ASSERT_NO_FATAL_FAILURE(WaitForClosedFd(connected_fd));
     }
+}
+
+TEST_F(SocketTest, app_connect_success_after_socket_failure) {
+    butil::EndPoint point;
+    butil::fd_guard listener;
+    ASSERT_NO_FATAL_FAILURE(ListenOnFreePort(&point, &listener));
+    auto paused = std::make_shared<PausedAppConnect>();
+    brpc::SocketOptions options;
+    options.remote_side = point;
+    options.app_connect = paused;
+    brpc::SocketId id;
+    ASSERT_EQ(0, brpc::Socket::Create(options, &id));
+    brpc::SocketUniquePtr socket;
+    ASSERT_EQ(0, brpc::Socket::Address(id, &socket));
+
+    WaitData result;
+    const timespec deadline = butil::seconds_from_now(5);
+    brpc::Socket::WriteOptions write_options;
+    write_options.abstime = &deadline;
+    ASSERT_EQ(0, bthread_id_create2(&write_options.id_wait, &result, OnWaitIdReset));
+    auto cleanup = butil::MakeScopeGuard([&] {
+        socket->SetFailed();
+        if (paused->started.timed_wait(deadline) == 0 && paused->done) {
+            PausedAppConnect::Complete(ECANCELED, paused.get());
+        }
+        bthread_id_cancel(write_options.id_wait);
+    });
+
+    butil::IOBuf request;
+    request.append("queued application request");
+    ASSERT_EQ(0, socket->Write(&request, &write_options));
+    ASSERT_EQ(0, paused->started.timed_wait(deadline));
+
+    ASSERT_EQ(0, socket->SetFailed(ECANCELED, "Canceled during application connect"));
+    PausedAppConnect::Complete(0, paused.get());
+    EXPECT_EQ(ECANCELED, result.error_code);
+    EXPECT_EQ(nullptr, socket->_write_head.load(butil::memory_order_acquire));
 }
 
 TEST_F(SocketTest, single_threaded_connect_and_write) {

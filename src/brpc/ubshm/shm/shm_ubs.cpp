@@ -38,7 +38,6 @@ namespace brpc {
 namespace ubring {
 #define UBRING_MK_UBSM(ret, fn, args) ret (*fn) args = nullptr
 #include "brpc/ubshm/ubs_mem/declare_shm_ubs.h"
-#define SHM_RIGHT_MODE 0666
 #define UBRING_REGION_NAME_PREFIX "UbrONE2ALLRegion"
 DEFINE_uint32(node_location, 1, "Location of the ub machine.");
 DEFINE_bool(shm_wr_delay_comp, true, "Indicates whether to enable the write relay."
@@ -133,9 +132,35 @@ static uint64_t AquireFlagIfWrDelayComp(const uint64_t flag)
     return flag | UBSM_FLAG_WR_DELAY_COMP;
 }
 
+RETURN_CODE CheckUbsShmSize(const SHM *shm, size_t actual_len)
+{
+    if (actual_len < shm->len) {
+        LOG(ERROR) << "Ubs shm=" << shm->name << " actual length=" << actual_len
+                   << " is shorter than requested length=" << shm->len << ".";
+        return SHM_ERR;
+    }
+    return UBRING_OK;
+}
+
+static RETURN_CODE CheckUbsShmActualSize(const SHM *shm,
+                                        int (*lookup)(const char *, ubsmem_shmem_info_t *))
+{
+    if (lookup == nullptr) {
+        LOG(ERROR) << "Ubs SDK cannot query shm size, refuse to map shm=" << shm->name;
+        return SHM_ERR;
+    }
+    ubsmem_shmem_info_t info = {};
+    int ret = lookup(shm->name, &info);
+    if (ret != UBSM_OK) {
+        LOG(ERROR) << "Ubs lookup shm=" << shm->name << " failed, ret=" << ret;
+        return SHM_ERR;
+    }
+    return CheckUbsShmSize(shm, info.size);
+}
+
 RETURN_CODE UbsShmLocalMalloc(SHM *shm)
 {
-    int ret = ubsmem_shmem_allocate(g_region_name, shm->name, shm->len, SHM_RIGHT_MODE,
+    int ret = ubsmem_shmem_allocate(g_region_name, shm->name, shm->len, SHM_SEGMENT_MODE,
         AquireFlagIfWrDelayComp(UBSM_FLAG_ONLY_IMPORT_NONCACHE | UBSM_FLAG_MEM_ANONYMOUS));
 do {
     if (ret == UBSM_ERR_ALREADY_EXIST) {
@@ -144,7 +169,7 @@ do {
             return SHM_ERR_EXIST;
         }
         LOG(INFO) << "Ubs delete shm name=" << shm->name << " success, try to recreate.";
-        ret = ubsmem_shmem_allocate(g_region_name, shm->name, shm->len, SHM_RIGHT_MODE,
+        ret = ubsmem_shmem_allocate(g_region_name, shm->name, shm->len, SHM_SEGMENT_MODE,
             AquireFlagIfWrDelayComp(UBSM_FLAG_ONLY_IMPORT_NONCACHE | UBSM_FLAG_MEM_ANONYMOUS));
         if (ret != UBSM_OK) {
             LOG(ERROR) << "Ubs recreate shm name=" << shm->name << " failed, ret=" << ret;
@@ -253,9 +278,13 @@ RETURN_CODE UbsShmLocalFree(SHM *shm)
     return UBRING_OK;
 }
 
-RETURN_CODE UbsShmRemoteMalloc(SHM *shm)
+RETURN_CODE UbsShmRemoteMallocWithOps(SHM *shm, const UbsShmMapOps *ops)
 {
-    int ret = ubsmem_shmem_map(nullptr, shm->len, PROT_READ | PROT_WRITE, MAP_SHARED, shm->name, 0, (void**)&(shm->addr));
+    if (CheckUbsShmActualSize(shm, ops->lookup) != UBRING_OK) {
+        return SHM_ERR;
+    }
+
+    int ret = ops->map(nullptr, shm->len, PROT_READ | PROT_WRITE, MAP_SHARED, shm->name, 0, (void**)&(shm->addr));
     if (ret != UBSM_OK) {
         LOG(ERROR) << "Ubs map Shm=" << shm->name << " failed, ret=" << ret;
         return SHM_ERR;
@@ -265,9 +294,19 @@ RETURN_CODE UbsShmRemoteMalloc(SHM *shm)
     return UBRING_OK;
 }
 
-RETURN_CODE UbsShmLocalMmap(SHM *shm, int prot)
+RETURN_CODE UbsShmRemoteMalloc(SHM *shm)
 {
-    int ret = ubsmem_shmem_map(nullptr, shm->len, prot, MAP_SHARED, shm->name, 0, (void**)&(shm->addr));
+    const UbsShmMapOps ops = {ubsmem_shmem_lookup, ubsmem_shmem_map};
+    return UbsShmRemoteMallocWithOps(shm, &ops);
+}
+
+RETURN_CODE UbsShmLocalMmapWithOps(SHM *shm, int prot, const UbsShmMapOps *ops)
+{
+    if (CheckUbsShmActualSize(shm, ops->lookup) != UBRING_OK) {
+        return SHM_ERR;
+    }
+
+    int ret = ops->map(nullptr, shm->len, prot, MAP_SHARED, shm->name, 0, (void**)&(shm->addr));
     if (ret != UBSM_OK) {
         LOG(ERROR) << "Ubs map Shm=" << shm->name << " failed, ret=" << ret;
         return SHM_ERR;
@@ -275,6 +314,12 @@ RETURN_CODE UbsShmLocalMmap(SHM *shm, int prot)
 
     LOG(INFO) << "Ubs mmap remote shm=" << shm->name << " length=" << shm->len << " success.";
     return UBRING_OK;
+}
+
+RETURN_CODE UbsShmLocalMmap(SHM *shm, int prot)
+{
+    const UbsShmMapOps ops = {ubsmem_shmem_lookup, ubsmem_shmem_map};
+    return UbsShmLocalMmapWithOps(shm, prot, &ops);
 }
 
 RETURN_CODE UbsShmRemoteFree(SHM *shm)

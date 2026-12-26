@@ -27,6 +27,8 @@ COPTS = [
 ]
 
 TEST_BUTIL_SOURCES = [
+    "arena_unittest.cc",
+    "rapidjson_allocator_unittest.cc",
     "at_exit_unittest.cc",
     "atomicops_unittest.cc",
     "base64_unittest.cc",
@@ -131,7 +133,7 @@ TEST_BUTIL_SOURCES = [
     "seqlock_unittest.cpp",
     "butil_unittest_main.cpp",
 ] + select({
-    "@bazel_tools//tools/osx:darwin_x86_64": [],
+    "@bazel_tools//src/conditions:darwin": [],
     "//conditions:default": [
         "test_file_util_linux.cc",
         "proc_maps_linux_unittest.cc",
@@ -281,6 +283,38 @@ cc_test(
     ],
 )
 
+config_setting(
+    name = "brpc_with_flatbuffers_and_rdma",
+    define_values = {
+        "BRPC_WITH_FLATBUFFERS": "true",
+        "BRPC_WITH_RDMA": "true",
+    },
+)
+
+# Requires real RDMA hardware; run only when this target is explicitly selected.
+cc_test(
+    name = "brpc_flatbuffers_rdma_unittest",
+    srcs = [
+        "brpc_flatbuffers_rdma_unittest.cpp",
+        "brpc_rdma_test_flags.h",
+        ":flatbuffers_test_messages",
+    ],
+    copts = COPTS,
+    includes = ["."],
+    tags = [
+        "exclusive",
+        "manual",
+    ],
+    target_compatible_with = select({
+        ":brpc_with_flatbuffers_and_rdma": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = [
+        "//:brpc",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
 # Textual inclusion fixes the two implementations' initialization order. Static
 # linking supplies the remaining brpc objects without duplicate flag definitions.
 cc_library(
@@ -303,6 +337,20 @@ cc_test(
     ] + TCMALLOC_DEP_UNLESS_ASAN,
 )
 
+cc_library(
+    name = "rdma_test_helper",
+    hdrs = [
+        "brpc_rdma_test_common.h",
+        "brpc_rdma_test_flags.h",
+        "rdma_test_helper.h",
+    ],
+    deps = [
+        ":cc_test_proto",
+        "//:brpc",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
 generate_unittests(
     name = "brpc_unittests",
     srcs = glob(
@@ -311,12 +359,14 @@ generate_unittests(
             "brpc_collector_premain_unittest.cpp",
             "brpc_flatbuffers_unittest.cpp",
             "brpc_flatbuffers_protocol_unittest.cpp",
+            "brpc_flatbuffers_rdma_unittest.cpp",
         ],
     ),
     deps = [
         ":gperftools_helper",
         "//:brpc",
         ":cc_test_proto",
+        ":rdma_test_helper",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
     ] + TCMALLOC_DEP_UNLESS_ASAN,
@@ -345,6 +395,7 @@ generate_unittests(
         "brpc_http_rpc_protocol_unittest.cpp": ["exclusive"],
         "brpc_redis_unittest.cpp": ["external", "local"],
         "brpc_rdma_unittest.cpp": ["exclusive"],
+        "brpc_srq_unittest.cpp": ["exclusive"],
         "brpc_server_unittest.cpp": ["exclusive"],
         "brpc_socket_unittest.cpp": ["exclusive"],
         "brpc_ssl_unittest.cpp": ["exclusive"],
@@ -352,6 +403,7 @@ generate_unittests(
         "brpc_mysql_auth_handshake_unittest.cpp": ["external", "local"],
         "brpc_mysql_connection_type_unittest.cpp": ["external", "local"],
         "brpc_mysql_prepared_integration_unittest.cpp": ["external", "local"],
+        "brpc_mysql_prepared_lifetime_unittest.cpp": ["local"],
         "brpc_mysql_txn_integration_unittest.cpp": ["external", "local"],
         "brpc_mysql_pool_concurrency_unittest.cpp": ["external", "local"],
     },

@@ -425,15 +425,17 @@ int VersionedRefWithId<T>::Create(VRefId* id, Args&&... args) {
         ADDITIONAL_REF_USING, butil::memory_order_relaxed);
     BAIDU_CASSERT((butil::is_result_int<decltype(&T::OnCreated), T, Args...>::value),
                   "T::OnCreated must accept Args params and return int");
-    // At last, call T::OnCreated() to initialize the T object.
-    if (t->OnCreated(std::forward<Args>(args)...) != 0) {
+    // OnCreated() can expose T to another thread, which may fail and recycle
+    // it before Create() returns. Pin it until we have copied its id.
+    vref_with_id->AddReference();
+    const int rc = t->OnCreated(std::forward<Args>(args)...);
+    if (rc != 0) {
         vref_with_id->SetFailed();
-        // NOTE: This object may be recycled at this point,
-        // don't touch anything.
-        return -1;
+    } else {
+        *id = vref_with_id->_this_id;
     }
-    *id = vref_with_id->_this_id;
-    return 0;
+    vref_with_id->Dereference(); // May recycle T; do not touch it afterward.
+    return rc == 0 ? 0 : -1;
 }
 
 template<typename T>
@@ -563,7 +565,7 @@ int VersionedRefWithId<T>::ReleaseAdditionalReferenceImpl(bool permanent) {
     do {
         AdditionalRefStatus expect = ADDITIONAL_REF_USING;
         if (_additional_ref_status.compare_exchange_strong(
-                expect, permanent ? ADDITIONAL_REF_RELEASED 
+                expect, permanent ? ADDITIONAL_REF_RELEASED
                                   : ADDITIONAL_REF_RELEASED_ON_FAILURE,
                 butil::memory_order_relaxed, butil::memory_order_relaxed)) {
             CallBeforeAdditionalRefReleased(static_cast<T*>(this));
