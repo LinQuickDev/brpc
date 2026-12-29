@@ -74,6 +74,8 @@ const urma_eid_t* GetUrmaLocalEid();
 
 // Return true when the selected URMA device is a bonding provider device.
 bool IsUrmaBondingDevice();
+// Balance requires ordered delivery across the physical paths of a Jetty.
+bool RequiresOrderedUrmaBonding();
 
 // Find the priority whose advertised transport-path capability exactly
 // matches @tp_type. Returns -1 when the device does not report one.

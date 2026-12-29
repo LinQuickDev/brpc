@@ -87,6 +87,9 @@ struct UrmaResource {
     urma_jfce_t* jfce{nullptr};   // event mode only; null in polling mode
     urma_jfr_t* jfr{nullptr};
     urma_jetty_t* jetty{nullptr};
+    // Set only after the provider has enabled ordered balance on this Jetty.
+    // The current UMDK API has no such capability and leaves the version at 0.
+    uint32_t ordered_bonding_version{0};
     // Imported peer objects (created per-connection, not pooled).
     urma_target_jetty_t* remote_jetty{nullptr};
     urma_target_seg_t* remote_seg{nullptr};
@@ -219,12 +222,11 @@ private:
     // Returns 0 on success.
     int ImportPeer(const ParsedHello& peer);
 
-    // Post @num recv WRs into the local JFR. If @zerocopy, use a fresh pool
-    // buffer; otherwise reuse the fixed _rbuf slot. Returns 0 on success.
-    int PostRecv(uint32_t num, bool zerocopy);
+    // Prepost every slot in the local JFR before entering the data path.
+    int PostInitialReceives();
 
-    // Post a single recv WR pointing at @block of @block_size.
-    int DoPostRecv(void* block, size_t block_size);
+    // Post the specified RQ slot, replacing its buffer after zero-copy delivery.
+    int PostRecv(uint16_t slot, bool replace_buffer);
 
     // Send a pure-ACK URMA_OPC_SEND_IMM WR with no payload. @imm carries the
     // number of receive WRs reposted for peer-side flow-control credit.
@@ -238,7 +240,7 @@ private:
     // the URMA input processor, repost the recv WR, and ack. Returns bytes
     // received
     // (0 for send completions), or -1 on error (errno set).
-    ssize_t HandleCompletion(const urma_cr_t& cr);
+    ssize_t HandleCompletion(const urma_cr_t& cr, bool bonding);
 
     // Queue received bytes for InputMessenger. CQ receive completions can
     // arrive while the server is still waiting for the final TCP handshake
@@ -294,6 +296,7 @@ private:
 
     // Per-WR send buffers (own the IOBuf until the SEND completes).
     std::vector<butil::IOBuf> _sbuf;
+    std::vector<uint8_t> _sq_completed;
     // Per-WR recv buffers (zero-copy targets).
     std::vector<butil::IOBuf> _rbuf;
     std::vector<void*> _rbuf_data;
@@ -309,11 +312,9 @@ private:
     butil::atomic<uint16_t> _new_rq_wrs{0};              // new recv WRs (to ack)
     uint16_t _sq_imm_window_size{0};                     // budget for pure-ack WRs
 
-    // SQ producer / consumer indices.
-    uint16_t _sq_current{0};
-    uint16_t _sq_sent{0};
-    // RQ consumer index.
-    uint16_t _rq_received{0};
+    // SEND IDs start at one. Zero identifies a credit-only send completion.
+    butil::atomic<uint64_t> _sq_next_wr_id{1};
+    uint64_t _sq_reclaim_wr_id{1};
 
     // Butex for waking the handshake bthread parked in ReadFromFd.
     butil::atomic<int>* _read_butex{nullptr};

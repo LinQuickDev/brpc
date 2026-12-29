@@ -44,4 +44,8 @@ message UrmaHello {
     required uint64 seg_va = 9;          // segment virtual address
     required uint64 seg_len = 10;        // segment length in bytes
     required uint32 seg_token_id = 11;   // segment token id
+
+    // Present when the local provider has enabled ordered balance delivery.
+    // Both peers must advertise the same supported version.
+    optional uint32 ordered_bonding_version = 12;
 }

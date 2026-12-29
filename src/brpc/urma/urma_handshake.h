@@ -48,7 +48,13 @@ struct ParsedHello {
     uint64_t seg_va = 0;            // segment virtual address
     uint64_t seg_len = 0;          // segment length in bytes
     uint32_t seg_token_id = 0;      // segment token id
+    uint32_t ordered_bonding_version = 0;
 };
+
+constexpr uint32_t ORDERED_BONDING_V1 = 1;
+
+bool CanNegotiateOrderedBonding(bool local_balance, uint32_t local_version,
+                                uint32_t peer_version);
 
 // Validate all values that influence resource import and queue/window sizing.
 // Both v2 and v3 handshakes must pass this check before negotiation succeeds.

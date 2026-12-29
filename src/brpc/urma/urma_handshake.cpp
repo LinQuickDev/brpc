@@ -188,6 +188,14 @@ bool ValidHello(const ParsedHello& h) {
     return true;
 }
 
+bool CanNegotiateOrderedBonding(bool local_balance, uint32_t local_version,
+                                uint32_t peer_version) {
+    if (!local_balance) {
+        return local_version == 0 && peer_version == 0;
+    }
+    return local_version == ORDERED_BONDING_V1 && peer_version == local_version;
+}
+
 // File-local (not in the anonymous namespace so it can be friend-declared
 // from urma_endpoint.h's UrmaEndpoint). Reads the body following the magic
 // and translates it into ParsedHello.
@@ -328,7 +336,13 @@ int UrmaHandshakeServerV3::ReceiveAndParseRemoteHello(ParsedHello* out,
 int UrmaHandshakeServerV3::SendLocalHello() {
     UrmaHello msg;
     _ep->FillLocalHelloV3(&msg);
-    // v3 has no zero-out path; the client rejects jetty_id==0 via ValidHello.
+    auto* tp = static_cast<UrmaTransport*>(_ep->_socket->_transport.get());
+    if (tp->_urma_state.load(butil::memory_order_acquire) ==
+        UrmaTransport::URMA_OFF) {
+        // Old v3 clients also decline a hello without a usable jetty.
+        msg.set_jetty_id(0);
+        msg.clear_ordered_bonding_version();
+    }
     return _ep->WriteHelloV3(msg);
 }
 
@@ -337,6 +351,9 @@ int UrmaHandshakeServerV3::SendLocalHello() {
 // ============================================================================
 
 UrmaHandshake* CreateClientHandshake(UrmaEndpoint* ep) {
+    if (RequiresOrderedUrmaBonding()) {
+        return new UrmaHandshakeClientV3(ep);
+    }
     switch (FLAGS_urma_client_handshake_version) {
     case 3: return new UrmaHandshakeClientV3(ep);
     case 2:
